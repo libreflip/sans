@@ -186,6 +186,8 @@ impl ScanSession {
         let step = self.cycle.step;
         match (step, input) {
             (Step::Starting, Input::Begin) => {
+                // Arm belongs to attempt 1, so an Arm failure is logged too.
+                self.new_record();
                 self.cycle.step = Step::Arming;
                 out.push(Effect::Lift(LiftRequest::Arm, self.cycle.vacuum()));
             }
@@ -211,7 +213,7 @@ impl ScanSession {
                 self.cycle.step = Step::Blocked;
             }
             (Step::Arming, Input::LiftFinished(LiftOutcome::Completed(_))) => {
-                self.begin_attempt(&mut out);
+                self.vacuum_off_for_baseline(&mut out);
             }
             (Step::VacuumOff, Input::Board(BoardCommand::Relay(Relay::Vacuum, false), Ok(_))) => {
                 self.cycle.vacuum_off = true;
@@ -315,7 +317,8 @@ impl ScanSession {
                 self.left_sequence += 2;
                 self.attempt = 1;
                 self.previous = self.canonical.take();
-                self.begin_attempt(&mut out);
+                self.new_record();
+                self.vacuum_off_for_baseline(&mut out);
             }
             (Step::Saving, Input::Saved(Err(error))) => self.fail(
                 AttemptResult::Failed,
@@ -351,8 +354,8 @@ impl ScanSession {
         out
     }
 
-    /// Start a Capture attempt at its Pressure-baseline gate.
-    fn begin_attempt(&mut self, out: &mut Vec<Effect>) {
+    /// Start a Capture attempt's record; it is logged however the attempt ends.
+    fn new_record(&mut self) {
         self.cycle.record = AttemptRecord {
             left_sequence: self.left_sequence,
             attempt: self.attempt,
@@ -361,6 +364,10 @@ impl ScanSession {
             ..AttemptRecord::default()
         };
         self.cycle.unlogged = true;
+    }
+
+    /// The Pressure-baseline gate: `VACUUM OFF` first.
+    fn vacuum_off_for_baseline(&mut self, out: &mut Vec<Effect>) {
         self.cycle.step = Step::VacuumOff;
         out.push(Effect::Board(BoardCommand::Relay(Relay::Vacuum, false)));
     }
@@ -820,6 +827,19 @@ mod tests {
         );
         assert!(driver.session.canonical.is_some());
         assert_eq!(driver.session.capture, CaptureStatus::Ready);
+    }
+
+    #[test]
+    fn an_arm_fault_is_logged_as_attempt_one() {
+        let mut driver = Driver::new();
+        driver.feed(Input::Begin);
+        driver.take_log();
+        driver.finish(LiftOutcome::Fault(LiftFault::CommandRejected(
+            "busy".into(),
+        )));
+
+        assert_eq!(driver.take_log(), ["ALL OFF", "save Failed 0 pages=false"]);
+        assert_eq!(driver.session.cycle.record.attempt, 1);
     }
 
     #[test]

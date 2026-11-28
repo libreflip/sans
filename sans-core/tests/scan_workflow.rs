@@ -513,8 +513,10 @@ fn a_failed_capture_during_the_hold_stops_and_switches_the_light_off() {
     );
     started.until(|_| started.log().contains(&"LIGHT OFF".to_string()));
     let log = commands(&started);
-    let capture = log.iter().position(|entry| entry == "session capture");
-    let press = log.iter().position(|entry| entry == "PRESS?");
+    let position = |command: &str| log.iter().position(|entry| entry == command);
+    let (Some(capture), Some(press)) = (position("session capture"), position("PRESS?")) else {
+        panic!("no capture or baseline in {log:?}");
+    };
     assert!(capture > press, "{log:?}");
 }
 
