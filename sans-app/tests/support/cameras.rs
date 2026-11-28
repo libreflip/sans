@@ -159,6 +159,9 @@ impl FixtureFactory {
         board.settle_after_one_read.insert(11, 1);
         board.set_bool(IS_HOMED, false);
         board.set_bool(TRAJECTORY_DONE, true);
+        // Touchdown meets the book at -250 mm (8 mm per motor turn), so the
+        // Capture cycle reaches its press hold and captures there.
+        board.contact_turns = Some(-250.0 / 8.0);
         let calls = CaptureCalls::default();
         (
             Self::Scanner {

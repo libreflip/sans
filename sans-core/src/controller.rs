@@ -883,26 +883,27 @@ fn spawn_controller<Factory: MachineFactory>(
                                             })
                                         }),
                                 };
-                                let sent = machine.as_ref().is_some_and(|machine| {
-                                    lit.is_ok()
-                                        && machine.send(MachineRequest::SessionCapture).is_ok()
-                                });
-                                match lit {
-                                    Err(error) => {
-                                        log::error!("Scan session start failed: {error}");
-                                        session.capture = CaptureStatus::Blocked { reason: error }
-                                    }
-                                    Ok(()) if sent => capturing = Some(CaptureFor::Session),
-                                    Ok(()) => {
-                                        log::error!("Scan session capture failed: the Camera thread has stopped");
-                                        session.capture = CaptureStatus::Blocked {
-                                            reason: "the Camera thread has stopped".into(),
-                                        }
-                                    }
+                                if let Err(error) = &lit {
+                                    log::error!("Scan session start failed: {error}");
+                                    session.capture = CaptureStatus::Blocked {
+                                        reason: error.clone(),
+                                    };
                                 }
                                 Workflow::Scanning(Box::new(session))
                             }
                         };
+                        if matches!(&state.workflow, Workflow::Scanning(session)
+                            if session.capture == CaptureStatus::Ready)
+                        {
+                            CycleDriver {
+                                lift: &mut lift,
+                                board: &mut board,
+                                machine: &machine,
+                                capturing: &mut capturing,
+                                within: command_ms,
+                            }
+                            .drive(&mut state.workflow, Input::Begin);
+                        }
                         if !state.publish(&mut lift, &mut board) {
                             return;
                         }

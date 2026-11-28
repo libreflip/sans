@@ -6,13 +6,13 @@
 //! feeds each board reply straight back before anything else, so a step that
 //! awaits a reply always ends its effects with that one command.
 //!
-//! One successful Capture cycle:
+//! The session arms the lift axis once. Then one successful Capture cycle:
 //!
-//! 1. A stationary Capture pair becomes canonical and starts attempt 1. The
-//!    first cycle then arms the lift axis.
-//! 2. `VACUUM OFF`, then at least one second from its `OK`, then `PRESS?` for
+//! 1. `VACUUM OFF`, then at least one second from its `OK`, then `PRESS?` for
 //!    the Pressure baseline, then Touchdown with nothing in between. After a
 //!    turn the Turn blower stays on until the Touchdown's descent cutoff.
+//! 2. While the Touchdown hold presses the book flat, the Capture pair. The
+//!    attempt's first valid pair is canonical.
 //! 3. Vacuum and Flutter fan on, then a lift to the classification anchor,
 //!    where the classifier starts.
 //! 4. Once the page is acquired: up to the wiggle start, the vacuum-on wiggle
@@ -20,7 +20,7 @@
 //!    the vacuum-off anchor, vacuum off (classification ends), and up to the
 //!    final lift. The suction box stays there with the Turn blower on.
 //! 5. Both Page records and the attempt record are saved. Only then does the
-//!    next Sequence pair begin, with its own Capture pair at the final lift.
+//!    next Sequence pair begin, back at step 1.
 //!
 //! #27 makes no retries. A pickup failure cancels any running lift, switches
 //! the relays `ALL OFF`, logs the attempt and blocks the session. A failed
@@ -57,6 +57,8 @@ pub(super) enum BoardCommand {
 /// Something that happened to the Scan session.
 #[derive(Debug)]
 pub(super) enum Input {
+    /// The Scan session started.
+    Begin,
     Captured(Result<Arc<CapturePair>, String>),
     /// The reply to the last board command; `Some` carries a `PRESS?` reading.
     Board(BoardCommand, Result<Option<f32>, String>),
@@ -87,7 +89,8 @@ pub(super) enum Effect {
 /// Where the Capture cycle is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Step {
-    Capturing,
+    /// Waiting for [`Input::Begin`].
+    Starting,
     Arming,
     /// Waiting for `VACUUM OFF` before the Pressure baseline.
     VacuumOff,
@@ -97,6 +100,8 @@ pub(super) enum Step {
     /// Waiting for `PRESS?`.
     Baseline,
     Touchdown,
+    /// The Touchdown hold presses the book while the Capture pair is taken.
+    Capturing,
     /// Touchdown is done; switching the Turn blower off, vacuum and Flutter fan on.
     Pickup,
     /// A page-turn leg is running.
@@ -122,9 +127,8 @@ pub(super) struct Cycle {
     pub(super) step: Step,
     pickup: PickupProfile,
     record: AttemptRecord,
-    /// The canonical pair started an attempt whose record is not yet saved.
+    /// An attempt started and its record is not yet saved.
     unlogged: bool,
-    armed: bool,
     /// An exact `OK` to `VACUUM OFF` or `ALL OFF`, with no `VACUUM ON` since.
     vacuum_off: bool,
     /// The Turn blower was switched on after the last turn.
@@ -135,11 +139,10 @@ pub(super) struct Cycle {
 impl Cycle {
     pub(super) fn new(pickup: &PickupProfile) -> Self {
         Self {
-            step: Step::Capturing,
+            step: Step::Starting,
             pickup: pickup.clone(),
             record: AttemptRecord::default(),
             unlogged: false,
-            armed: false,
             vacuum_off: false,
             turn_blower_on: false,
             classifier: None,
@@ -182,30 +185,23 @@ impl ScanSession {
         let mut out = Vec::new();
         let step = self.cycle.step;
         match (step, input) {
-            (Step::Capturing, Input::Captured(Ok(pair))) => {
-                self.canonical = Some(pair);
-                self.capture = CaptureStatus::Ready;
-                self.cycle.record = AttemptRecord {
-                    left_sequence: self.left_sequence,
-                    attempt: self.attempt,
-                    vacuum_working_threshold_mbar: self.cycle.pickup.vacuum_working_drop_mbar,
-                    pickup_threshold_mbar: self.cycle.pickup.pickup_drop_mbar,
-                    ..AttemptRecord::default()
-                };
-                self.cycle.unlogged = true;
-                if self.cycle.armed {
-                    self.vacuum_off_for_baseline(&mut out);
-                } else {
-                    self.cycle.step = Step::Arming;
-                    out.push(Effect::Lift(LiftRequest::Arm, self.cycle.vacuum()));
-                }
+            (Step::Starting, Input::Begin) => {
+                self.cycle.step = Step::Arming;
+                out.push(Effect::Lift(LiftRequest::Arm, self.cycle.vacuum()));
             }
-            (Step::Capturing, Input::Captured(Err(error))) => self.fail(
-                AttemptResult::Failed,
-                format!("Capture pair failed: {error}"),
-                false,
-                &mut out,
-            ),
+            (Step::Capturing, Input::Captured(Ok(pair))) => {
+                self.canonical.get_or_insert(pair);
+                self.capture = CaptureStatus::Ready;
+                self.cycle.step = Step::Pickup;
+                self.vacuum_on(&mut out);
+            }
+            // Only Stop releases a Touchdown hold that no lift follows.
+            (Step::Capturing, Input::Captured(Err(error))) => {
+                self.capture = CaptureStatus::Blocked {
+                    reason: format!("Capture pair failed: {error}"),
+                };
+                self.stop(format!("Capture pair failed: {error}"), &mut out);
+            }
             (_, Input::Board(command, Err(error))) => {
                 self.stop(format!("{command:?} failed: {error}"), &mut out);
             }
@@ -215,8 +211,7 @@ impl ScanSession {
                 self.cycle.step = Step::Blocked;
             }
             (Step::Arming, Input::LiftFinished(LiftOutcome::Completed(_))) => {
-                self.cycle.armed = true;
-                self.vacuum_off_for_baseline(&mut out);
+                self.begin_attempt(&mut out);
             }
             (Step::VacuumOff, Input::Board(BoardCommand::Relay(Relay::Vacuum, false), Ok(_))) => {
                 self.cycle.vacuum_off = true;
@@ -252,7 +247,7 @@ impl ScanSession {
             ) => {
                 self.cycle.turn_blower_on = false;
                 if step == Step::Pickup {
-                    self.vacuum_on(&mut out);
+                    self.capture_pair(&mut out);
                 }
             }
             (Step::Touchdown, Input::LiftFinished(LiftOutcome::Completed(Some(hold)))) => {
@@ -262,7 +257,7 @@ impl ScanSession {
                 if self.cycle.turn_blower_on {
                     out.push(turn_blower(false));
                 } else {
-                    self.vacuum_on(&mut out);
+                    self.capture_pair(&mut out);
                 }
             }
             (Step::Pickup, Input::Board(BoardCommand::Relay(Relay::Vacuum, true), Ok(_))) => {
@@ -320,9 +315,7 @@ impl ScanSession {
                 self.left_sequence += 2;
                 self.attempt = 1;
                 self.previous = self.canonical.take();
-                self.capture = CaptureStatus::Capturing;
-                self.cycle.step = Step::Capturing;
-                out.push(Effect::Capture);
+                self.begin_attempt(&mut out);
             }
             (Step::Saving, Input::Saved(Err(error))) => self.fail(
                 AttemptResult::Failed,
@@ -358,9 +351,24 @@ impl ScanSession {
         out
     }
 
-    fn vacuum_off_for_baseline(&mut self, out: &mut Vec<Effect>) {
+    /// Start a Capture attempt at its Pressure-baseline gate.
+    fn begin_attempt(&mut self, out: &mut Vec<Effect>) {
+        self.cycle.record = AttemptRecord {
+            left_sequence: self.left_sequence,
+            attempt: self.attempt,
+            vacuum_working_threshold_mbar: self.cycle.pickup.vacuum_working_drop_mbar,
+            pickup_threshold_mbar: self.cycle.pickup.pickup_drop_mbar,
+            ..AttemptRecord::default()
+        };
+        self.cycle.unlogged = true;
         self.cycle.step = Step::VacuumOff;
         out.push(Effect::Board(BoardCommand::Relay(Relay::Vacuum, false)));
+    }
+
+    fn capture_pair(&mut self, out: &mut Vec<Effect>) {
+        self.capture = CaptureStatus::Capturing;
+        self.cycle.step = Step::Capturing;
+        out.push(Effect::Capture);
     }
 
     fn vacuum_on(&mut self, out: &mut Vec<Effect>) {
@@ -676,8 +684,7 @@ mod tests {
 
     impl Driver {
         fn new() -> Self {
-            let mut session = ScanSession::new(PathBuf::from("/session"), 200, &pickup());
-            session.capture = CaptureStatus::Capturing;
+            let session = ScanSession::new(PathBuf::from("/session"), 200, &pickup());
             Self {
                 session,
                 now: Instant::now(),
@@ -730,14 +737,15 @@ mod tests {
             std::mem::take(&mut self.log)
         }
 
-        /// From a capture to stationary at the classification anchor.
+        /// From the attempt's start to stationary at the classification anchor.
         fn run_to_classification(&mut self) {
-            self.feed(Input::Captured(Ok(Arc::new(pair()))));
-            if self.session.cycle.step == Step::Arming {
+            if self.session.cycle.step == Step::Starting {
+                self.feed(Input::Begin);
                 self.finish(LiftOutcome::Completed(None));
             }
             self.advance(BASELINE_WAIT);
             self.finish(hold());
+            self.feed(Input::Captured(Ok(Arc::new(pair()))));
             self.finish(LiftOutcome::Completed(None));
         }
 
@@ -772,9 +780,9 @@ mod tests {
     }
 
     #[test]
-    fn first_cycle_arms_then_waits_a_second_from_vacuum_off_before_the_baseline_and_touchdown() {
+    fn first_cycle_arms_waits_a_second_for_the_baseline_and_captures_during_the_hold() {
         let mut driver = Driver::new();
-        driver.feed(Input::Captured(Ok(Arc::new(pair()))));
+        driver.feed(Input::Begin);
         assert_eq!(driver.take_log(), ["Arm"]);
         driver.finish(LiftOutcome::Completed(None));
         assert_eq!(driver.take_log(), ["Vacuum off"]);
@@ -794,6 +802,46 @@ mod tests {
         assert_eq!(
             record.baseline_at.as_deref(),
             Some("1970-01-01T00:00:01.000Z")
+        );
+
+        // The pair is taken while the Touchdown hold presses the book.
+        driver.finish(hold());
+        assert_eq!(driver.take_log(), ["capture"]);
+        assert_eq!(driver.session.capture, CaptureStatus::Capturing);
+        assert!(driver.session.canonical.is_none());
+        driver.feed(Input::Captured(Ok(Arc::new(pair()))));
+        assert_eq!(
+            driver.take_log(),
+            [
+                "Vacuum on",
+                "FlutterFan on",
+                "ToClassificationStart NotConfirmedOff"
+            ]
+        );
+        assert!(driver.session.canonical.is_some());
+        assert_eq!(driver.session.capture, CaptureStatus::Ready);
+    }
+
+    #[test]
+    fn a_failed_capture_during_the_hold_stops() {
+        let mut driver = Driver::new();
+        driver.feed(Input::Begin);
+        driver.finish(LiftOutcome::Completed(None));
+        driver.advance(BASELINE_WAIT);
+        driver.finish(hold());
+        driver.take_log();
+
+        driver.feed(Input::Captured(Err("Right Camera timed out".into())));
+
+        assert_eq!(
+            driver.take_log(),
+            ["Stop Capture pair failed: Right Camera timed out"],
+            "only Stop releases the hold"
+        );
+        assert!(driver.session.canonical.is_none());
+        assert_eq!(
+            driver.session.take_unlogged().unwrap().record.result,
+            AttemptResult::Stopped
         );
     }
 
@@ -835,7 +883,11 @@ mod tests {
         assert!(driver.take_log().is_empty());
 
         driver.feed(Input::Saved(Ok(())));
-        assert_eq!(driver.take_log(), ["capture"]);
+        assert_eq!(
+            driver.take_log(),
+            ["Vacuum off"],
+            "the next attempt, no Arm"
+        );
         assert_eq!(
             (driver.session.left_sequence, driver.session.attempt),
             (2, 1)
@@ -849,10 +901,8 @@ mod tests {
         let mut driver = Driver::new();
         driver.run_to_classification();
         driver.turn();
-        driver.feed(Input::Saved(Ok(())));
         driver.take_log();
-
-        driver.feed(Input::Captured(Ok(Arc::new(pair()))));
+        driver.feed(Input::Saved(Ok(())));
         driver.advance(BASELINE_WAIT);
         assert_eq!(
             driver.take_log(),
@@ -864,6 +914,8 @@ mod tests {
         assert_eq!(driver.take_log(), ["TurnBlower off"]);
 
         driver.finish(hold());
+        assert_eq!(driver.take_log(), ["capture"]);
+        driver.feed(Input::Captured(Ok(Arc::new(pair()))));
         assert_eq!(
             driver.take_log(),
             [
@@ -876,24 +928,19 @@ mod tests {
     }
 
     #[test]
-    fn a_touchdown_without_a_cutoff_switches_the_turn_blower_off_before_vacuum() {
+    fn a_touchdown_without_a_cutoff_switches_the_turn_blower_off_before_the_capture() {
         let mut driver = Driver::new();
         driver.run_to_classification();
         driver.turn();
         driver.feed(Input::Saved(Ok(())));
-        driver.feed(Input::Captured(Ok(Arc::new(pair()))));
         driver.advance(BASELINE_WAIT);
         driver.take_log();
 
         driver.finish(hold());
         assert_eq!(
             driver.take_log(),
-            [
-                "TurnBlower off",
-                "Vacuum on",
-                "FlutterFan on",
-                "ToClassificationStart NotConfirmedOff"
-            ]
+            ["TurnBlower off", "capture"],
+            "the blower is off before the pair is taken"
         );
     }
 

@@ -444,8 +444,8 @@ fn page_width_outside_the_profile_bounds_is_rejected_and_ready_is_separate() {
 }
 
 #[test]
-fn start_creates_a_utc_scan_session_lights_and_keeps_the_first_pair_as_canonical() {
-    let started = start(homing_board(), vec![pair(7)]);
+fn start_creates_a_utc_scan_session_and_captures_its_canonical_pair_during_the_hold() {
+    let started = start(book_board(), vec![pair(7)]);
     home(&started);
     ready(&started, 210);
 
@@ -453,7 +453,7 @@ fn start_creates_a_utc_scan_session_lights_and_keeps_the_first_pair_as_canonical
     started.send(ControllerIntent::Start);
     started.send(ControllerIntent::Start);
     let snapshot = started.until(|snapshot| {
-        scanning(snapshot).is_some_and(|view| view.capture.status == CaptureStatus::Ready)
+        scanning(snapshot).is_some_and(|view| view.capture.latest_complete_pair.is_some())
     });
 
     let view = scanning(&snapshot).unwrap();
@@ -472,40 +472,55 @@ fn start_creates_a_utc_scan_session_lights_and_keeps_the_first_pair_as_canonical
         "{name}"
     );
     assert_eq!(view.directory, started.data_root.join(name));
-    assert!(fs::read_dir(&view.directory).unwrap().next().is_none());
-    let log = started.log();
-    let light = log.iter().position(|entry| entry == "LIGHT ON").unwrap();
-    let capture = log.iter().position(|entry| entry == "session capture");
-    assert!(capture.is_some_and(|capture| capture > light), "{log:?}");
+    assert!(
+        !view.directory.join("0000.jpg").exists(),
+        "saved only after the turn"
+    );
+    // Lit, then the baseline and Touchdown, then the pair while the hold presses.
+    let log = commands(&started);
+    assert_eq!(
+        log[..5],
+        [
+            "LIGHT ON",
+            "PRESS START",
+            "VACUUM OFF",
+            "PRESS?",
+            "session capture"
+        ]
+    );
+    assert_eq!(
+        started.requested_states(),
+        vec![1, 11, 8],
+        "armed once, before the Touchdown"
+    );
     assert!(!log.contains(&"diagnostic capture".to_string()));
 }
 
 #[test]
-fn a_failed_first_capture_blocks_without_a_canonical_pair() {
-    let started = start(homing_board(), vec![failed()]);
+fn a_failed_capture_during_the_hold_stops_and_switches_the_light_off() {
+    let started = start(book_board(), vec![failed()]);
     home(&started);
     ready(&started, 200);
 
     started.send(ControllerIntent::Start);
-    let snapshot = started.until(|snapshot| {
-        scanning(snapshot)
-            .is_some_and(|view| matches!(view.capture.status, CaptureStatus::Blocked { .. }))
-    });
+    let stopped = started.until(|snapshot| snapshot.stop.is_some());
 
-    let view = scanning(&snapshot).unwrap();
-    assert_eq!(view.capture.latest_complete_pair, None);
-    assert_eq!((view.left_sequence, view.attempt), (0, 1));
-    // A blocked first capture does not leave the light on.
+    // Only Stop releases the Touchdown hold.
+    let cause = stopped.stop.unwrap().cause;
     assert!(
-        started.log().ends_with(&["LIGHT OFF".to_string()]),
-        "{:?}",
-        started.log()
+        matches!(&cause, StopCause::Uncertain(reason) if reason.contains("Capture pair failed")),
+        "{cause:?}"
     );
+    started.until(|_| started.log().contains(&"LIGHT OFF".to_string()));
+    let log = commands(&started);
+    let capture = log.iter().position(|entry| entry == "session capture");
+    let press = log.iter().position(|entry| entry == "PRESS?");
+    assert!(capture > press, "{log:?}");
 }
 
 #[test]
 fn the_green_button_is_new_book_in_idle_start_in_ready_and_stop_while_active() {
-    let started = start(homing_board(), vec![pair(1)]);
+    let started = start(book_board(), vec![pair(1)]);
     let gate = started.gate.lock().unwrap();
     // Inert in Setup: nothing homes and nothing stops.
     started.press_button_and_settle();
@@ -598,7 +613,7 @@ fn the_led_follows_setup_idle_ready_scanning_and_stop() {
 
 #[test]
 fn stop_during_the_first_capture_switches_the_light_off_and_does_not_block_home() {
-    let started = start(homing_board(), vec![pair(1), pair(2)]);
+    let started = start(book_board(), vec![pair(1), pair(2)]);
     home(&started);
     ready(&started, 200);
     // The Cameras never answer while the test holds the gate.
@@ -631,8 +646,6 @@ fn stop_then_clear_stop_returns_to_idle_without_another_home() {
     let started = start(homing_board(), vec![pair(1)]);
     home(&started);
     ready(&started, 200);
-    // Held captures keep the Capture cycle from arming before the Stop.
-    let gate = started.gate.lock().unwrap();
     started.send(ControllerIntent::Start);
     started.until(|snapshot| scanning(snapshot).is_some());
 
@@ -640,8 +653,11 @@ fn stop_then_clear_stop_returns_to_idle_without_another_home() {
     let confirmed = started.until(|snapshot| {
         snapshot.stop.as_ref().map(|stop| &stop.verdict) == Some(&StopVerdict::Confirmed)
     });
-    drop(gate);
     assert!(matches!(confirmed.screen, MachineScreen::Setup(_)));
+    // Start's Arm may or may not leave the host before Stop's urgent idle
+    // retires it, so compare what Clear Stop adds.
+    let stopped = started.requested_states();
+    assert_eq!(stopped.last(), Some(&1), "Stop idles: {stopped:?}");
     started.send(ControllerIntent::ClearStop);
     let cleared = started.until(|snapshot| snapshot.stop.is_none());
 
@@ -653,8 +669,8 @@ fn stop_then_clear_stop_returns_to_idle_without_another_home() {
     );
     assert_eq!(
         started.requested_states(),
-        vec![1, 11, 1],
-        "clear neither homes nor arms"
+        stopped,
+        "Clear Stop neither homes nor arms"
     );
 }
 
@@ -749,7 +765,8 @@ fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next(
     started.send(ControllerIntent::Start);
     let next = started.until(|snapshot| {
         scanning(snapshot).is_some_and(|view| {
-            view.left_sequence == 2 && view.capture.status == CaptureStatus::Ready
+            view.left_sequence == 2
+                && view.capture.latest_complete_pair.as_deref() == Some(&pair(8).unwrap())
         })
     });
     let view = scanning(&next).unwrap();
@@ -767,18 +784,18 @@ fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next(
     let expected = [
         "LIGHT ON",
         "PRESS START",
-        "session capture",
         "VACUUM OFF",
         "PRESS?",
+        "session capture",
         "VACUUM ON",
         "FAN ON",
         "FAN OFF",
         "BLOWER ON",
         "VACUUM OFF",
-        "session capture",
         "VACUUM OFF",
         "PRESS?",
         "BLOWER OFF",
+        "session capture",
         "VACUUM ON",
         "FAN ON",
     ];

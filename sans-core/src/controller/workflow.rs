@@ -144,7 +144,7 @@ impl ScanSession {
             attempt: 1,
             canonical: None,
             previous: None,
-            capture: CaptureStatus::Capturing,
+            capture: CaptureStatus::Ready,
             lift_op: None,
             cycle: Cycle::new(pickup),
         }
