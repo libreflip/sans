@@ -10,6 +10,7 @@ mod support;
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use sans_core::{
@@ -35,6 +36,8 @@ struct Board {
     events: mpsc::Receiver<MachineEvent>,
     /// The Pressure drop streamed while the vacuum is on.
     vacuum_drop: Arc<Mutex<f32>>,
+    /// How long each relay or `PRESS?` reply takes, like a real serial round trip.
+    reply_delay: Arc<Mutex<Duration>>,
     vacuum: bool,
     streaming: bool,
     last_reading: Option<Instant>,
@@ -43,6 +46,11 @@ struct Board {
 impl Board {
     fn push(&self, command: &str) {
         self.log.lock().unwrap().push(command.into());
+    }
+
+    fn reply(&self, command: &str) {
+        thread::sleep(*self.reply_delay.lock().unwrap());
+        self.push(command);
     }
 
     fn pressure(&self) -> f32 {
@@ -86,12 +94,12 @@ impl MachineBoard for Board {
             Relay::FlutterFan => "FAN",
             Relay::TurnBlower => "BLOWER",
         };
-        self.push(&format!("{name} {}", if on { "ON" } else { "OFF" }));
+        self.reply(&format!("{name} {}", if on { "ON" } else { "OFF" }));
         Ok(())
     }
 
     fn read_pressure(&mut self) -> Result<f32, String> {
-        self.push("PRESS?");
+        self.reply("PRESS?");
         Ok(self.pressure())
     }
 
@@ -215,6 +223,7 @@ struct Started {
     gate: Arc<Mutex<()>>,
     lose_cameras: mpsc::Sender<SetupBlocker>,
     vacuum_drop: Arc<Mutex<f32>>,
+    reply_delay: Arc<Mutex<Duration>>,
     data_root: std::path::PathBuf,
     markers: std::cell::Cell<u16>,
     _temp: tempfile::TempDir,
@@ -276,6 +285,7 @@ fn start(board: FakeFibre, captures: Vec<Result<CapturePair, CapturePairError>>)
     let (lose_cameras, lost) = mpsc::channel();
     let opener = FakeOpener::new(board);
     let vacuum_drop = Arc::new(Mutex::new(0.0));
+    let reply_delay = Arc::new(Mutex::new(Duration::ZERO));
     let controller = bootstrap(
         Some(&path),
         Factory {
@@ -284,6 +294,7 @@ fn start(board: FakeFibre, captures: Vec<Result<CapturePair, CapturePairError>>)
                 log: Arc::clone(&log),
                 events,
                 vacuum_drop: Arc::clone(&vacuum_drop),
+                reply_delay: Arc::clone(&reply_delay),
                 vacuum: false,
                 streaming: false,
                 last_reading: None,
@@ -305,6 +316,7 @@ fn start(board: FakeFibre, captures: Vec<Result<CapturePair, CapturePairError>>)
         gate,
         lose_cameras,
         vacuum_drop,
+        reply_delay,
         // The fixture's relative data root resolves beside the profile.
         data_root: temp.path().join("scan-data"),
         markers: Default::default(),
@@ -755,6 +767,25 @@ fn commands(started: &Started) -> Vec<String> {
         .into_iter()
         .filter(|entry| !entry.starts_with("LED"))
         .collect()
+}
+
+#[test]
+fn a_slow_board_reply_does_not_leave_the_next_lift_request_without_a_fresh_sample() {
+    let started = start(book_board(), vec![pair(7)]);
+    home(&started);
+    ready(&started, 200);
+    // Longer than the profile's telemetry max age: lift samples queue up
+    // while the controller waits for the reply.
+    *started.reply_delay.lock().unwrap() = Duration::from_millis(400);
+
+    started.send(ControllerIntent::Start);
+    let snapshot = started.until(|snapshot| {
+        snapshot.stop.is_some()
+            || scanning(snapshot).is_some_and(|view| view.capture.latest_complete_pair.is_some())
+    });
+
+    assert_eq!(snapshot.stop, None);
+    assert!(commands(&started).contains(&"session capture".to_string()));
 }
 
 #[test]

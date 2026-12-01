@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -598,6 +598,8 @@ fn spawn_controller<Factory: MachineFactory>(
             let mut board: Option<Box<dyn MachineBoard>> = None;
             let mut board_setup: Option<Result<SetupDiagnostic, SetupBlocker>> = None;
             let mut capturing: Option<CaptureFor> = None;
+            // Messages a Capture cycle step received while it caught up on lift samples.
+            let mut deferred: VecDeque<Inbox> = VecDeque::new();
             let page_width = &profile.profile().page_width;
             let command_ms = Duration::from_millis(profile.profile().timeouts.command_ms);
             let mut state = Projection {
@@ -656,6 +658,8 @@ fn spawn_controller<Factory: MachineFactory>(
                     machine: &machine,
                     capturing: &mut capturing,
                     within: command_ms,
+                    inbox: &inbox,
+                    deferred: &mut deferred,
                 };
                 // A cutoff and a finish from one pass arrive in that order.
                 for id in cycle.lift.take_cutoffs() {
@@ -695,13 +699,19 @@ fn spawn_controller<Factory: MachineFactory>(
                     .min();
                 // A board event is handled before anything else is received.
                 let board_event = board.as_mut().and_then(|board| board.poll());
-                let message = match (board_event, wait) {
-                    (Some(event), _) => Inbox::BoardEvent(event),
-                    (None, None) => match inbox.recv() {
+                let message = match (board_event, deferred.pop_front(), wait) {
+                    (Some(event), message, _) => {
+                        if let Some(message) = message {
+                            deferred.push_front(message);
+                        }
+                        Inbox::BoardEvent(event)
+                    }
+                    (None, Some(message), _) => message,
+                    (None, None, None) => match inbox.recv() {
                         Ok(message) => message,
                         Err(_) => return,
                     },
-                    (None, Some(wait)) => match inbox.recv_timeout(wait) {
+                    (None, None, Some(wait)) => match inbox.recv_timeout(wait) {
                         Ok(message) => message,
                         Err(RecvTimeoutError::Timeout) => {
                             if lift.refresh_due(Instant::now())
@@ -901,6 +911,8 @@ fn spawn_controller<Factory: MachineFactory>(
                                 machine: &machine,
                                 capturing: &mut capturing,
                                 within: command_ms,
+                                inbox: &inbox,
+                                deferred: &mut deferred,
                             }
                             .drive(&mut state.workflow, Input::Begin);
                         }
@@ -970,6 +982,8 @@ fn spawn_controller<Factory: MachineFactory>(
                                     machine: &machine,
                                     capturing: &mut capturing,
                                     within: command_ms,
+                                    inbox: &inbox,
+                                    deferred: &mut deferred,
                                 }
                                 .drive(&mut state.workflow, Input::Captured(result));
                             }
@@ -1009,6 +1023,8 @@ fn spawn_controller<Factory: MachineFactory>(
                             machine: &machine,
                             capturing: &mut capturing,
                             within: command_ms,
+                            inbox: &inbox,
+                            deferred: &mut deferred,
                         }
                         .drive(&mut state.workflow, Input::Saved(result));
                         if changed && !state.publish(&mut lift, &mut board) {
@@ -1026,6 +1042,8 @@ fn spawn_controller<Factory: MachineFactory>(
                             machine: &machine,
                             capturing: &mut capturing,
                             within: command_ms,
+                            inbox: &inbox,
+                            deferred: &mut deferred,
                         }
                         .drive(&mut state.workflow, Input::Pressure(mbar));
                         let due = lift.last_publish.is_none_or(|last| {
@@ -1103,6 +1121,9 @@ struct CycleDriver<'a> {
     capturing: &'a mut Option<CaptureFor>,
     /// The `ALL OFF` reply budget.
     within: Duration,
+    inbox: &'a Receiver<Inbox>,
+    /// Where [`CycleDriver::catch_up`] keeps the other messages, in order.
+    deferred: &'a mut VecDeque<Inbox>,
 }
 
 impl CycleDriver<'_> {
@@ -1121,14 +1142,18 @@ impl CycleDriver<'_> {
                 match effect {
                     Effect::Board(command) => {
                         let reply = self.board_command(command);
+                        self.catch_up();
                         inputs.push_back(Input::Board(command, reply));
                     }
-                    Effect::Lift(request, vacuum) => match self.lift.begin(now, request, vacuum) {
-                        Ok(id) => session.lift_op = Some(id),
-                        Err(rejection) => inputs.push_back(Input::LiftRefused(format!(
-                            "{request:?} was refused: {rejection:?}"
-                        ))),
-                    },
+                    Effect::Lift(request, vacuum) => {
+                        let now = self.catch_up();
+                        match self.lift.begin(now, request, vacuum) {
+                            Ok(id) => session.lift_op = Some(id),
+                            Err(rejection) => inputs.push_back(Input::LiftRefused(format!(
+                                "{request:?} was refused: {rejection:?}"
+                            ))),
+                        }
+                    }
                     Effect::CancelLift => {
                         if let Some(id) = session.lift_op {
                             self.lift.cancel(now, id);
@@ -1164,6 +1189,23 @@ impl CycleDriver<'_> {
             }
         }
         changed
+    }
+
+    /// Feed the lift-axis samples that queued while this thread waited on a
+    /// board reply, so the next lift request and readiness see a fresh one.
+    /// Other messages wait in `deferred`. Returns the time after catching up.
+    fn catch_up(&mut self) -> Instant {
+        while let Ok(message) = self.inbox.try_recv() {
+            match message {
+                Inbox::Link(event) => {
+                    self.lift
+                        .handle(Instant::now(), &event, &mut relays(self.board));
+                    self.lift.apply(event);
+                }
+                other => self.deferred.push_back(other),
+            }
+        }
+        Instant::now()
     }
 
     fn board_command(&mut self, command: BoardCommand) -> Result<Option<f32>, String> {
