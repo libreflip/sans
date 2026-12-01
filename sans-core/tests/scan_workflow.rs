@@ -663,6 +663,9 @@ fn stop_during_the_first_capture_switches_the_light_off_and_does_not_block_home(
     home(&started);
     drop(gate);
     // The late pair belongs to the ended session; the workflow carries on.
+    // Start is ignored while that capture runs, so wait for it to finish:
+    // its result reaches the controller before the next two round trips.
+    started.until(|_| started.log().contains(&"session capture".to_string()));
     ready(&started, 200);
     started.send(ControllerIntent::Start);
     started.until(|snapshot| scanning(snapshot).is_some());

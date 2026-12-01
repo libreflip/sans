@@ -105,7 +105,8 @@
 //!   for lift-away or Stop. Lift-away restores position control at the press current;
 //!   only the following motion restores the board's current limit. An idle axis,
 //!   as after Stop, gets the board's velocity limit, limiter and current limit
-//!   back through `RestoreLimits`, and so does Exit. A completed hold
+//!   back through `RestoreLimits`; Exit asks for it outside an operation or
+//!   live hold. Operations are `Busy` while it is in flight. A completed hold
 //!   keeps monitoring travel and mode evidence. #60 must check contact detection,
 //!   actual stopping distance and whether the press current can lift the load.
 //! - Stop (reference): a Disarm, which floats the motor phases upstream. What
@@ -385,10 +386,7 @@ pub struct LiftOperations {
     /// A torque press may have left the board's velocity limit and limiter
     /// changed; the next Arm, Home or move, or a restore, writes them back.
     pressed: bool,
-    /// The in-flight `RestoreLimits`.
-    restore: Option<Ticket>,
-    /// A restore failed in this epoch since the last press; no retry.
-    restore_failed: bool,
+    restore: Restore,
     board_torque: crate::TorqueSettings,
     axis_index: u8,
     live_hold_limit_mm: Option<f32>,
@@ -451,6 +449,17 @@ struct Touchdown {
     cutoff_mm: Option<f32>,
 }
 
+/// Where giving the ODrive back the limits a Touchdown changed stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Restore {
+    /// None is in flight; one may be sent when something was changed.
+    Ready,
+    /// The `RestoreLimits` in flight.
+    InFlight(Ticket),
+    /// It failed in this epoch since the last press; no retry until either changes.
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Window {
     opened_at: Instant,
@@ -490,8 +499,7 @@ impl LiftOperations {
             press_limit: false,
             board_current_a: None,
             pressed: false,
-            restore: None,
-            restore_failed: false,
+            restore: Restore::Ready,
             board_torque: crate::TorqueSettings::default(),
             axis_index: profile.odrive.axis,
             live_hold_limit_mm: None,
@@ -519,7 +527,8 @@ impl LiftOperations {
         if self.latch.is_some() {
             return Err(LiftRejection::Latched);
         }
-        if self.active.is_some() {
+        // An operation never overlaps a restore of the board's own limits.
+        if self.active.is_some() || self.restoring_board_limits() {
             return Err(LiftRejection::Busy);
         }
         if !self.verified {
@@ -708,7 +717,7 @@ impl LiftOperations {
 
     /// Whether a restore of the ODrive's own limits is in flight.
     pub fn restoring_board_limits(&self) -> bool {
-        self.restore.is_some()
+        matches!(self.restore, Restore::InFlight(_))
     }
 
     /// The latest time `poll` must be called.
@@ -962,25 +971,42 @@ impl LiftOperations {
     /// Submit `RestoreLimits` unless one is in flight, it failed since the
     /// last press, or nothing was changed. True while one is in flight.
     fn request_restore(&mut self, link: &mut Port<'_>) -> bool {
-        if self.restore.is_some() {
-            return true;
-        }
         let current_limit_a = self.board_current_a.filter(|_| self.press_limit);
-        if self.restore_failed || !(self.pressed || current_limit_a.is_some()) {
-            return false;
+        match self.restore {
+            Restore::InFlight(_) => return true,
+            Restore::Failed => return false,
+            Restore::Ready if !(self.pressed || current_limit_a.is_some()) => return false,
+            Restore::Ready => {}
         }
-        self.restore = link(
-            LinkCommand::RestoreLimits { current_limit_a },
-            Priority::Ordinary,
-        );
-        self.restore_failed = self.restore.is_none();
-        self.restore.is_some()
+        let command = LinkCommand::RestoreLimits { current_limit_a };
+        self.restore = link(command, Priority::Ordinary).map_or(Restore::Failed, Restore::InFlight);
+        self.restoring_board_limits()
+    }
+
+    /// Fold in the restore's result. No operation ran meanwhile: `start`
+    /// is `Busy` while a restore is in flight.
+    fn restore_finished(&mut self, result: &CommandResult) {
+        if *result != CommandResult::Completed {
+            log::warn!("cannot restore the ODrive limits a Touchdown changed: {result:?}");
+            self.restore = Restore::Failed;
+            return;
+        }
+        log::info!("ODrive limits a Touchdown changed are restored");
+        self.restore = Restore::Ready;
+        self.pressed = false;
+        if self.press_limit {
+            self.press_limit = false;
+            self.applied_limit_a = self.board_current_a;
+        }
     }
 
     fn submit(&mut self, command: LinkCommand, priority: Priority, link: &mut Port<'_>) {
         if matches!(command, LinkCommand::BeginTorquePress { .. }) {
             self.pressed = true;
-            self.restore_failed = false;
+            // A new press gets its own restore attempt.
+            if self.restore == Restore::Failed {
+                self.restore = Restore::Ready;
+            }
         }
         let ticket = link(command, priority);
         if let Some(active) = self.active.as_mut() {
@@ -1077,8 +1103,7 @@ impl LiftOperations {
         if epoch_changed {
             // A new epoch never reuses the previous one's Disarm confirmation.
             self.stop_disarm = None;
-            self.restore = None;
-            self.restore_failed = false;
+            self.restore = Restore::Ready;
             self.stop_confirmed_at = None;
             // The new gate idles the axis, and Arm resets the setpoint.
             self.live_hold_mm = None;
@@ -1107,20 +1132,8 @@ impl LiftOperations {
         result: &CommandResult,
         link: &mut Port<'_>,
     ) {
-        if self.restore == Some(ticket) {
-            self.restore = None;
-            if *result == CommandResult::Completed {
-                log::info!("ODrive limits a Touchdown changed are restored");
-                self.pressed = false;
-                if self.press_limit {
-                    self.press_limit = false;
-                    self.applied_limit_a = self.board_current_a;
-                }
-            } else {
-                log::warn!("cannot restore the ODrive limits a Touchdown changed: {result:?}");
-                self.restore_failed = true;
-            }
-            return;
+        if self.restore == Restore::InFlight(ticket) {
+            return self.restore_finished(result);
         }
         if self.stop_disarm == Some(ticket) {
             self.stop_disarm = None;

@@ -1523,17 +1523,18 @@ impl LiftAxis {
         drop(link);
         let deadline = Instant::now() + EXIT_RESTORE_WAIT;
         while restoring && self.ops.restoring_board_limits() {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                log::warn!("Exit did not wait for the ODrive limits to be restored");
-                return;
-            };
+            let left = deadline.saturating_duration_since(Instant::now());
             match inbox.recv_timeout(left) {
                 Ok(Inbox::Link(event)) => {
                     self.handle(Instant::now(), &event, relays);
                     self.apply(event);
                 }
                 Ok(_) => {}
-                Err(_) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    log::warn!("Exit did not wait for the ODrive limits to be restored");
+                    return;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }

@@ -2113,6 +2113,11 @@ fn restoring_the_boards_limits_on_request_waits_out_a_live_hold() {
     let mut link = port(&mut rig.engine, &mut rig.tickets, rig.now);
     assert!(rig.ops.restore_board_limits(&mut link));
     drop(link);
+    // No operation overlaps the restore.
+    assert_eq!(
+        rig.start(touchdown(PRESS_A, None), Off),
+        Err(LiftRejection::Busy)
+    );
     rig.run_until(50, |rig| !rig.ops.restoring_board_limits());
     assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&4.8));
 }
