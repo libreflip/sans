@@ -541,7 +541,7 @@ impl LiftOperations {
                     now,
                     post_turn_page_width_mm,
                     press_current_a.unwrap_or(self.motion.touchdown_press_current_a),
-                    velocity_limit_mm_s,
+                    velocity_limit_mm_s.or(self.motion.touchdown_velocity_limit_mm_s),
                     vacuum,
                 )?,
                 window: None,

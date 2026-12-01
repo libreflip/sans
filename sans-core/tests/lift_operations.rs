@@ -96,9 +96,14 @@ fn port<'a>(
 
 impl Rig {
     fn new(lift_axis: &str) -> Self {
+        Self::with_profile(&format!("{VALID_PROFILE}{lift_axis}"))
+    }
+
+    /// A rig for a whole Machine profile.
+    fn with_profile(profile: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sans.toml");
-        fs::write(&path, format!("{VALID_PROFILE}{lift_axis}")).unwrap();
+        fs::write(&path, profile).unwrap();
         let prepared = prepare_machine_profile(Some(&path)).unwrap();
         let profile = prepared.profile();
         let sign = match profile.odrive.lift_axis.as_ref().unwrap().direction {
@@ -2028,6 +2033,26 @@ fn torque_touchdown_defaults_to_the_lower_native_speed_limit() {
     rig.start(touchdown(PRESS_A, None), Off).unwrap();
     assert_eq!(rig.f32_writes(CONTROLLER_VEL_LIMIT).last(), Some(&0.5));
     assert_eq!(rig.f32_writes(INPUT_TORQUE).last(), Some(&-0.2));
+}
+
+#[test]
+fn the_profile_touchdown_speed_applies_unless_the_request_names_one() {
+    let profile = VALID_PROFILE.replace(
+        "touchdown_press_current_a = 2.0\n",
+        "touchdown_press_current_a = 2.0\ntouchdown_velocity_limit_mm_s = 4.0\n",
+    );
+    for (requested, turns_s) in [(None, 0.5), (Some(6.0), 0.75)] {
+        let mut rig = Rig::with_profile(&format!("{profile}{LIFT_AXIS}"));
+        home(&mut rig);
+        arm(&mut rig);
+        rig.start(touchdown(PRESS_A, requested), Off).unwrap();
+        // 8 mm per motor turn.
+        assert_eq!(
+            rig.f32_writes(CONTROLLER_VEL_LIMIT).last(),
+            Some(&turns_s),
+            "{requested:?}"
+        );
+    }
 }
 
 #[test]

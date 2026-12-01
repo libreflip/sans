@@ -283,6 +283,11 @@ pub struct MotionProfile {
     /// ODrive's own `current_lim`. The lift-away move keeps the press limit;
     /// the motion after it restores the board's own.
     pub touchdown_press_current_a: f32,
+    /// How fast a Touchdown may descend, in mm/s; at most the ODrive's own
+    /// `controller.config.vel_limit`. Absent, it is the lower of the ODrive's
+    /// controller and trajectory velocity limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touchdown_velocity_limit_mm_s: Option<f32>,
     /// Lift percentage at which pressure classification begins.
     pub classification_start_percent: f32,
     /// Lift percentage at which the downward wiggle begins.
@@ -852,6 +857,9 @@ fn validate_motion(motion: &MotionProfile, problems: &mut Vec<String>) {
         motion.touchdown_press_current_a,
         problems,
     );
+    if let Some(velocity) = motion.touchdown_velocity_limit_mm_s {
+        validate_positive_finite("motion.touchdown_velocity_limit_mm_s", velocity, problems);
+    }
     if !(motion.classification_start_percent
         < motion.wiggle_start_percent - motion.wiggle_retreat_percent
         && motion.wiggle_retreat_percent < motion.wiggle_start_percent

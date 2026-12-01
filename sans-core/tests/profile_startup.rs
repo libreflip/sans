@@ -231,6 +231,11 @@ fn structural_mistakes_are_reported_with_the_selected_profile_path() {
             "motion.touchdown_press_current_a must be positive and finite",
         ),
         (
+            "touchdown_press_current_a = 2.0",
+            "touchdown_press_current_a = 2.0\ntouchdown_velocity_limit_mm_s = 0.0",
+            "motion.touchdown_velocity_limit_mm_s must be positive and finite",
+        ),
+        (
             "final_lift_percent = 105.0",
             "final_lift_percent = 105.1",
             "immutable 105%",

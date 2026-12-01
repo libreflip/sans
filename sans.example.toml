@@ -101,6 +101,10 @@ confirmation_samples = 3
 # The Touchdown press current is in amps and at most the ODrive's own current_lim;
 # it is provisional and unvalidated on hardware until #60 measures it.
 touchdown_press_current_a = 2.0
+# How fast a Touchdown descends onto the book, in mm/s; at most the ODrive's own
+# controller.config.vel_limit. Without it, Touchdown runs at the lower of the
+# ODrive's controller and trajectory velocity limits. Provisional, like the current.
+touchdown_velocity_limit_mm_s = 50.0
 classification_start_percent = 10.0
 wiggle_start_percent = 65.0
 wiggle_retreat_percent = 5.0
