@@ -663,12 +663,23 @@ fn stop_during_the_first_capture_switches_the_light_off_and_does_not_block_home(
     home(&started);
     drop(gate);
     // The late pair belongs to the ended session; the workflow carries on.
-    // Start is ignored while that capture runs, so wait for it to finish:
-    // its result reaches the controller before the next two round trips.
-    started.until(|_| started.log().contains(&"session capture".to_string()));
     ready(&started, 200);
-    started.send(ControllerIntent::Start);
-    started.until(|snapshot| scanning(snapshot).is_some());
+    // Start is ignored until that capture's result reaches the controller,
+    // which the test cannot observe, so retry it.
+    let deadline = Instant::now() + GATE_WAIT;
+    'started: loop {
+        assert!(Instant::now() < deadline, "Start never began a session");
+        started.send(ControllerIntent::Start);
+        let retry = Instant::now() + Duration::from_millis(200);
+        while let Ok(snapshot) = started
+            .controller
+            .recv_snapshot_timeout(retry.saturating_duration_since(Instant::now()))
+        {
+            if scanning(&snapshot).is_some() {
+                break 'started;
+            }
+        }
+    }
 }
 
 #[test]
