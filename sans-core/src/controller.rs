@@ -33,6 +33,8 @@ use workflow::{create_session_directory, ScanSession, Workflow};
 
 /// Telemetry-only snapshot changes publish at most four times a second.
 const TELEMETRY_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+/// How long Exit waits for the ODrive to get back the limits a Touchdown changed.
+const EXIT_RESTORE_WAIT: Duration = Duration::from_millis(500);
 
 /// The complete set of UI-to-controller actions.
 ///
@@ -922,6 +924,7 @@ fn spawn_controller<Factory: MachineFactory>(
                     }
                     Inbox::Intent(ControllerIntent::ReconnectLiftAxis) => lift.reconnect(),
                     Inbox::Intent(ControllerIntent::Exit) => {
+                        lift.restore_before_exit(&inbox, &mut relays(&mut board));
                         // The Machine thread still serves this before it sees the controller gone.
                         if let Workflow::Scanning(session) = &mut state.workflow {
                             state.orphans.extend(session.take_unlogged());
@@ -1509,6 +1512,30 @@ impl LiftAxis {
     fn cancel(&mut self, now: Instant, id: OperationId) {
         let mut link = port(&self.link);
         self.ops.cancel(now, id, &mut link);
+    }
+
+    /// Write back the ODrive limits a Touchdown changed and wait for the
+    /// result, at most [`EXIT_RESTORE_WAIT`]. Other messages are dropped:
+    /// the controller is exiting.
+    fn restore_before_exit(&mut self, inbox: &Receiver<Inbox>, relays: &mut Relays<'_>) {
+        let mut link = port(&self.link);
+        let restoring = self.ops.restore_board_limits(&mut link);
+        drop(link);
+        let deadline = Instant::now() + EXIT_RESTORE_WAIT;
+        while restoring && self.ops.restoring_board_limits() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                log::warn!("Exit did not wait for the ODrive limits to be restored");
+                return;
+            };
+            match inbox.recv_timeout(left) {
+                Ok(Inbox::Link(event)) => {
+                    self.handle(Instant::now(), &event, relays);
+                    self.apply(event);
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
     }
 
     /// Lift operations that finished since the last call.

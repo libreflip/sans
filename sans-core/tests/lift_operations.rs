@@ -1999,8 +1999,12 @@ fn stop_during_torque_entry_discards_stages_even_after_the_late_reply() {
     }
     rig.settle();
     rig.run_for(25);
-    assert_eq!(rig.board.writes.len(), mark);
-    assert_eq!(rig.board.writes.last().unwrap().0, REQUESTED_STATE);
+    // No press stage follows the idle write; only, once idle, the restore
+    // of the board's own limits.
+    assert_eq!(
+        rig.write_order_since(mark),
+        vec![CONTROLLER_VEL_LIMIT, CURRENT_MODE_VEL_LIMIT, CURRENT_LIM]
+    );
     assert_eq!(rig.board.requested_states().last(), Some(&1));
     assert!(rig
         .f32_writes(INPUT_TORQUE)
@@ -2053,6 +2057,64 @@ fn the_profile_touchdown_speed_applies_unless_the_request_names_one() {
             "{requested:?}"
         );
     }
+}
+
+#[test]
+fn a_stop_during_a_touchdown_restores_the_boards_own_limits_once_idle() {
+    let mut rig = armed();
+    let limiter = rig.board.writes_to(CURRENT_MODE_VEL_LIMIT).len();
+    rig.start(touchdown(PRESS_A, Some(4.0)), Off).unwrap();
+    rig.run_for(25);
+    assert_eq!(rig.f32_writes(CONTROLLER_VEL_LIMIT).last(), Some(&0.5));
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&PRESS_A));
+
+    rig.stop();
+    rig.run_for(50);
+
+    assert_eq!(rig.board.requested_states().last(), Some(&1), "idle first");
+    assert_eq!(rig.f32_writes(CONTROLLER_VEL_LIMIT).last(), Some(&1.0));
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&4.8));
+    let limiter_writes = rig.board.writes_to(CURRENT_MODE_VEL_LIMIT);
+    assert_eq!(
+        limiter_writes.len(),
+        limiter + 2,
+        "set for the press, then restored"
+    );
+    assert_eq!(limiter_writes.last(), Some(&vec![0]));
+    // Once: a quiet idle axis gets no more writes.
+    let writes = rig.board.writes.len();
+    rig.run_for(100);
+    assert_eq!(rig.board.writes.len(), writes);
+}
+
+#[test]
+fn restoring_the_boards_limits_on_request_waits_out_a_live_hold() {
+    let mut rig = touched_down();
+    let writes = rig.board.writes.len();
+    let mut link = port(&mut rig.engine, &mut rig.tickets, rig.now);
+    // The hold still presses in torque mode.
+    assert!(!rig.ops.restore_board_limits(&mut link));
+    drop(link);
+    rig.run_for(25);
+    assert_eq!(rig.board.writes.len(), writes);
+
+    // Lift-away returns to position control but keeps the press current.
+    let id = rig
+        .start(
+            MoveTo {
+                position_mm: -100.0,
+            },
+            Unknown,
+        )
+        .unwrap();
+    arrive(&mut rig);
+    assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&PRESS_A));
+    let mut link = port(&mut rig.engine, &mut rig.tickets, rig.now);
+    assert!(rig.ops.restore_board_limits(&mut link));
+    drop(link);
+    rig.run_until(50, |rig| !rig.ops.restoring_board_limits());
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&4.8));
 }
 
 #[test]

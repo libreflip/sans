@@ -530,6 +530,19 @@ fn a_failed_capture_during_the_hold_stops_and_switches_the_light_off() {
         panic!("no capture or baseline in {log:?}");
     };
     assert!(capture > press, "{log:?}");
+    // Once idle after the Stop, the board gets back the current limit the
+    // press lowered, and the velocity limiter it enabled.
+    let restored = || {
+        let board = started.opener.board.lock().unwrap();
+        let current = board.writes_to(CURRENT_LIM).last().cloned();
+        let limiter = board.writes_to(CURRENT_MODE_VEL_LIMIT).last().cloned();
+        current == Some(4.8f32.to_le_bytes().to_vec()) && limiter == Some(vec![0])
+    };
+    let deadline = Instant::now() + GATE_WAIT;
+    while !restored() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(restored());
 }
 
 #[test]

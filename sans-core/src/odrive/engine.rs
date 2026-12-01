@@ -144,6 +144,15 @@ pub enum LinkCommand {
         /// Positive maximum descent speed, within the board's native limit.
         velocity_mm_s: f32,
     },
+    /// Write back what a torque press changed: the controller velocity limit
+    /// and current-mode velocity limiter read before the first press, then
+    /// `motor.config.current_lim` when `current_limit_a` names one. Each write
+    /// is confirmed by readback. Refused while the axis presses in torque
+    /// control, or when there is nothing to restore. Not an energizing write.
+    RestoreLimits {
+        /// The ODrive's own current limit to write back, in amps.
+        current_limit_a: Option<f32>,
+    },
 }
 
 /// The outcome of one command. `Completed` means the named readback matched;
@@ -1914,6 +1923,41 @@ impl LinkEngine {
                 self.torque_restore.get_or_insert(native);
                 return Ok(stages);
             }
+            LinkCommand::RestoreLimits { current_limit_a } => {
+                if self.config.lift_axis.is_none() {
+                    return Err("the lift axis is uncommissioned".into());
+                }
+                let values = self
+                    .fresh_sample_inner(now)
+                    .ok_or("restoring limits needs a fresh sample")?
+                    .values;
+                if values.axis_state != AxisState::Idle
+                    && values.control_mode == CONTROL_MODE_TORQUE_CONTROL
+                {
+                    return Err("restoring limits needs an idle axis or position control".into());
+                }
+                let mut stages = VecDeque::new();
+                if let Some(original) = &self.torque_restore {
+                    stages.push_back(write_stage(
+                        Endpoint::ControllerVelLimit,
+                        WireValue::F32(original.velocity_turns_s),
+                    ));
+                    stages.push_back(write_stage(
+                        Endpoint::CurrentModeVelLimit,
+                        WireValue::Bool(original.velocity_limiter_enabled),
+                    ));
+                }
+                if let Some(amps) = current_limit_a {
+                    if !(amps.is_finite() && amps > 0.0) {
+                        return Err(format!("current limit {amps} A is not positive and finite"));
+                    }
+                    stages.push_back(write_stage(Endpoint::CurrentLimit, WireValue::F32(amps)));
+                }
+                if stages.is_empty() {
+                    return Err("no changed limit to restore".into());
+                }
+                return Ok(stages);
+            }
             LinkCommand::MoveAbsolute { position_mm } => {
                 let Some(lift_axis) = self.config.lift_axis.clone() else {
                     return Err("the lift axis is uncommissioned".into());
@@ -2395,7 +2439,10 @@ impl LinkEngine {
         } else {
             if matches!(
                 op.command,
-                LinkCommand::Arm | LinkCommand::Home | LinkCommand::MoveAbsolute { .. }
+                LinkCommand::Arm
+                    | LinkCommand::Home
+                    | LinkCommand::MoveAbsolute { .. }
+                    | LinkCommand::RestoreLimits { .. }
             ) {
                 self.torque_restore = None;
             }

@@ -103,7 +103,9 @@
 //! - Live hold: constant torque continues after completion. Hold depth limits
 //!   downward drift; it is never a deeper position target. Home and descents wait
 //!   for lift-away or Stop. Lift-away restores position control at the press current;
-//!   only the following motion restores the board's current limit. A completed hold
+//!   only the following motion restores the board's current limit. An idle axis,
+//!   as after Stop, gets the board's velocity limit, limiter and current limit
+//!   back through `RestoreLimits`, and so does Exit. A completed hold
 //!   keeps monitoring travel and mode evidence. #60 must check contact detection,
 //!   actual stopping distance and whether the press current can lift the load.
 //! - Stop (reference): a Disarm, which floats the motor phases upstream. What
@@ -380,6 +382,13 @@ pub struct LiftOperations {
     /// The ODrive's own `current_lim`, read at connection. It is not re-read
     /// while a press limit may be in force, so it stays the value to restore.
     board_current_a: Option<f32>,
+    /// A torque press may have left the board's velocity limit and limiter
+    /// changed; the next Arm, Home or move, or a restore, writes them back.
+    pressed: bool,
+    /// The in-flight `RestoreLimits`.
+    restore: Option<Ticket>,
+    /// A restore failed in this epoch since the last press; no retry.
+    restore_failed: bool,
     board_torque: crate::TorqueSettings,
     axis_index: u8,
     live_hold_limit_mm: Option<f32>,
@@ -480,6 +489,9 @@ impl LiftOperations {
             applied_limit_a: None,
             press_limit: false,
             board_current_a: None,
+            pressed: false,
+            restore: None,
+            restore_failed: false,
             board_torque: crate::TorqueSettings::default(),
             axis_index: profile.odrive.axis,
             live_hold_limit_mm: None,
@@ -682,6 +694,21 @@ impl LiftOperations {
             let reason = format!("{} timed out", phase_name(phase));
             self.stop(StopCause::Uncertain(reason), link);
         }
+    }
+
+    /// Write back the ODrive limits a Touchdown changed, as before exit: from
+    /// idle or position control, never during an operation or a live hold.
+    /// An idle axis gets this by itself. True while that restore is in flight.
+    pub fn restore_board_limits(&mut self, link: &mut Port<'_>) -> bool {
+        if self.active.is_some() || self.live_hold_mm.is_some() || !self.verified {
+            return false;
+        }
+        self.request_restore(link)
+    }
+
+    /// Whether a restore of the ODrive's own limits is in flight.
+    pub fn restoring_board_limits(&self) -> bool {
+        self.restore.is_some()
     }
 
     /// The latest time `poll` must be called.
@@ -932,7 +959,29 @@ impl LiftOperations {
         }
     }
 
+    /// Submit `RestoreLimits` unless one is in flight, it failed since the
+    /// last press, or nothing was changed. True while one is in flight.
+    fn request_restore(&mut self, link: &mut Port<'_>) -> bool {
+        if self.restore.is_some() {
+            return true;
+        }
+        let current_limit_a = self.board_current_a.filter(|_| self.press_limit);
+        if self.restore_failed || !(self.pressed || current_limit_a.is_some()) {
+            return false;
+        }
+        self.restore = link(
+            LinkCommand::RestoreLimits { current_limit_a },
+            Priority::Ordinary,
+        );
+        self.restore_failed = self.restore.is_none();
+        self.restore.is_some()
+    }
+
     fn submit(&mut self, command: LinkCommand, priority: Priority, link: &mut Port<'_>) {
+        if matches!(command, LinkCommand::BeginTorquePress { .. }) {
+            self.pressed = true;
+            self.restore_failed = false;
+        }
         let ticket = link(command, priority);
         if let Some(active) = self.active.as_mut() {
             active.ticket = ticket;
@@ -1028,6 +1077,8 @@ impl LiftOperations {
         if epoch_changed {
             // A new epoch never reuses the previous one's Disarm confirmation.
             self.stop_disarm = None;
+            self.restore = None;
+            self.restore_failed = false;
             self.stop_confirmed_at = None;
             // The new gate idles the axis, and Arm resets the setpoint.
             self.live_hold_mm = None;
@@ -1056,6 +1107,21 @@ impl LiftOperations {
         result: &CommandResult,
         link: &mut Port<'_>,
     ) {
+        if self.restore == Some(ticket) {
+            self.restore = None;
+            if *result == CommandResult::Completed {
+                log::info!("ODrive limits a Touchdown changed are restored");
+                self.pressed = false;
+                if self.press_limit {
+                    self.press_limit = false;
+                    self.applied_limit_a = self.board_current_a;
+                }
+            } else {
+                log::warn!("cannot restore the ODrive limits a Touchdown changed: {result:?}");
+                self.restore_failed = true;
+            }
+            return;
+        }
         if self.stop_disarm == Some(ticket) {
             self.stop_disarm = None;
             if *result == CommandResult::Completed {
@@ -1095,6 +1161,13 @@ impl LiftOperations {
             }
             return self.submit_phase(now, link);
         }
+        // These restore position control and the press's velocity settings.
+        if matches!(
+            active.phase,
+            Phase::Arm | Phase::Home | Phase::Move { .. } | Phase::Cancel { .. }
+        ) {
+            self.pressed = false;
+        }
         if matches!(active.phase, Phase::Arm) {
             return self.finish(LiftOutcome::Completed(None));
         }
@@ -1120,6 +1193,11 @@ impl LiftOperations {
         let Some(values) = sample.fresh_values(now).cloned() else {
             return;
         };
+        // Once idle with no operation, as after a Stop, write back what a
+        // Touchdown changed so the board is left as Sans found it.
+        if self.verified && self.active.is_none() && values.axis_state == AxisState::Idle {
+            self.request_restore(link);
+        }
         let holding = self.live_hold_mm.is_some();
         if values.encoder_error != 0 || !values.encoder_ready || !values.is_homed {
             self.clear_press_state();
