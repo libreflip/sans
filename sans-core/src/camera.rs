@@ -58,13 +58,32 @@ pub struct FrameCrop {
 }
 
 /// Owned sRGB pixels prepared for one preview view.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PreviewImage {
     /// Preview pixel width.
     pub width: u32,
     /// Preview pixel height.
     pub height: u32,
     rgb8: Arc<[u8]>,
+}
+
+/// Pixel bytes print as a length, so a debug log never dumps an image.
+struct ByteCount(usize);
+
+impl fmt::Debug for ByteCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.0)
+    }
+}
+
+impl fmt::Debug for PreviewImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewImage")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("rgb8", &ByteCount(self.rgb8.len()))
+            .finish()
+    }
 }
 
 impl PreviewImage {
@@ -82,7 +101,7 @@ pub struct NativeDetailPreviewError {
 }
 
 /// One owned, decoded, post-rotation frame.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CapturedFrame {
     /// Stable Camera role that produced the frame.
     pub role: CameraRole,
@@ -97,6 +116,21 @@ pub struct CapturedFrame {
     rgb8: Arc<[u8]>,
     full_page_preview: PreviewImage,
     native_detail_preview: Result<PreviewImage, NativeDetailPreviewError>,
+}
+
+impl fmt::Debug for CapturedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedFrame")
+            .field("role", &self.role)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("captured_at", &self.captured_at)
+            .field("crop", &self.crop)
+            .field("rgb8", &ByteCount(self.rgb8.len()))
+            .field("full_page_preview", &self.full_page_preview)
+            .field("native_detail_preview", &self.native_detail_preview)
+            .finish()
+    }
 }
 
 impl CapturedFrame {
@@ -650,6 +684,30 @@ mod tests {
             left: test_frame(CameraRole::Left),
             right: test_frame(CameraRole::Right),
         }
+    }
+
+    #[test]
+    fn debug_output_counts_pixel_bytes_instead_of_listing_them() {
+        let frame = CapturedFrame::from_unrotated_rgb8(
+            CameraRole::Left,
+            2,
+            2,
+            vec![201; 12],
+            SystemTime::UNIX_EPOCH,
+            0,
+            CropGeometry {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+
+        let debug = format!("{:?}", test_pair()) + &format!("{frame:?}");
+
+        assert!(debug.contains("rgb8: 12 bytes"), "{debug}");
+        assert!(!debug.contains("201"), "{debug}");
     }
 
     #[test]
