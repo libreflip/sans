@@ -1166,13 +1166,20 @@ impl LiftOperations {
                     Phase::Descend { .. } | Phase::Hold { .. } | Phase::Cancel { .. }
                 )
             });
+        // A Touchdown may start above the travel maximum, from Home, like a
+        // move whose target is inside travel; it must never rise past its start.
+        let upper_mm = match self.active.as_ref().map(|active| &active.phase) {
+            Some(Phase::Descend { touchdown, .. } | Phase::Hold { touchdown, .. }) => axis
+                .travel_maximum_mm
+                .max(touchdown.start_mm + axis.position_tolerance_mm),
+            _ => axis.travel_maximum_mm,
+        };
         if self.latch.is_none()
             && ((self.live_hold_mm.is_some()
                 && self
                     .live_hold_limit_mm
                     .is_some_and(|limit| position <= limit))
-                || (check_travel
-                    && (position < axis.travel_minimum_mm || position > axis.travel_maximum_mm)))
+                || (check_travel && (position < axis.travel_minimum_mm || position > upper_mm)))
         {
             return self.stop(
                 StopCause::Uncertain("lift motion left its travel or contact hold limit".into()),
@@ -1467,6 +1474,13 @@ fn sample_step(
             };
             if (contact.position_mm - touchdown.start_mm).abs() <= axis.touchdown_no_progress_mm {
                 return Step::Cancel(LiftFault::NoProgress);
+            }
+            // Outside travel there is no safe cancel either.
+            if contact.position_mm > axis.travel_maximum_mm {
+                return Step::Stop(format!(
+                    "contact at {} mm is above the travel maximum",
+                    contact.position_mm
+                ));
             }
             let limit_mm =
                 (contact.position_mm - axis.touchdown_hold_depth_mm).max(axis.travel_minimum_mm);

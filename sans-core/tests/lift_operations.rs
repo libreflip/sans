@@ -1308,6 +1308,39 @@ fn contact_too_close_to_travel_for_a_hold_target_is_never_clamped() {
 }
 
 #[test]
+fn a_touchdown_may_start_above_the_travel_maximum_but_never_rises_past_its_start() {
+    // Home is 0 mm, above this profile's -20 mm travel maximum.
+    let lift_axis = LIFT_AXIS.replace("travel_maximum_mm = 0.0", "travel_maximum_mm = -20.0");
+    let mut rig = armed_with(&lift_axis);
+    let id = rig.start(touchdown(PRESS_A, None), Off).unwrap();
+    rig.axis(-5.0, -5.0, -PRESS_A);
+    rig.run_for(150);
+    assert_eq!(rig.ops.status(rig.now).latch, None);
+    rig.axis(-200.0, 0.0, -PRESS_A);
+    rig.run_for(150);
+    rig.axis(-200.4, 0.0, -1.9);
+    rig.run_for(150);
+    assert!(
+        matches!(rig.outcome(id), Some(LiftOutcome::Completed(Some(_)))),
+        "{:?}",
+        rig.outcome(id)
+    );
+
+    let mut runaway = armed_with(&lift_axis);
+    let id = runaway.start(touchdown(PRESS_A, None), Off).unwrap();
+    runaway.axis(1.0, 5.0, -PRESS_A);
+    runaway.run_for(50);
+    assert!(
+        matches!(
+            runaway.outcome(id),
+            Some(LiftOutcome::Fault(LiftFault::Stopped(_)))
+        ),
+        "{:?}",
+        runaway.outcome(id)
+    );
+}
+
+#[test]
 fn dropped_telemetry_during_touchdown_ends_in_stop_never_contact() {
     let mut rig = armed();
     let request = touchdown(PRESS_A, None);
