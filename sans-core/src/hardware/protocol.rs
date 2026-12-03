@@ -51,14 +51,15 @@ pub enum LineKind {
     Err(String),
     /// Unsolicited `PRESS <mbar>` line during streaming
     Telemetry(f32),
-    /// A `PRESS ` line without a finite reading, such as the firmware's
-    /// sensor-failure text. It is never a command reply, so it costs one
-    /// sample, not the connection.
-    BadTelemetry(String),
+    /// A line shaped like no reply, telemetry or event: firmware debug text,
+    /// a sample split by it, a `PRESS ` line without a reading, line noise.
+    /// Only `OK`/`ERR` lines answer commands, so dropping it cannot shift
+    /// replies; a reply garbled into one fails its command by timeout.
+    Stray(String),
     /// Unsolicited `EVENT ...` line carrying a classified `EventKind`.
     /// `Unknown` retains the text after `EVENT `. Never a command reply.
     Event(EventKind),
-    /// Anything that doesn't match one of the above shapes
+    /// An `OK ` reply without a finite reading
     Malformed(String),
 }
 
@@ -68,7 +69,7 @@ pub fn classify_line(line: &str) -> LineKind {
     if let Some(rest) = line.strip_prefix("PRESS ") {
         return match parse_finite_pressure(rest) {
             Some(mbar) => LineKind::Telemetry(mbar),
-            None => LineKind::BadTelemetry(line.to_string()),
+            None => LineKind::Stray(line.to_string()),
         };
     }
 
@@ -95,7 +96,7 @@ pub fn classify_line(line: &str) -> LineKind {
         return LineKind::Err(reason.to_string());
     }
 
-    LineKind::Malformed(line.to_string())
+    LineKind::Stray(line.to_string())
 }
 
 fn parse_finite_pressure(text: &str) -> Option<f32> {
@@ -188,23 +189,23 @@ mod tests {
     }
 
     #[test]
-    fn classifies_press_lines_without_a_reading_as_bad_telemetry() {
+    fn classifies_lines_that_cannot_be_replies_as_stray() {
         for line in [
             "PRESS not_a_number",
             "PRESS NaN",
+            "PRESS ",
             "PRESS 117 - startPressure failed: 0",
+            "1035.88",
+            "74 - READY: 1",
+            "",
+            "garbage",
         ] {
-            assert_eq!(classify_line(line), LineKind::BadTelemetry(line.into()));
+            assert_eq!(classify_line(line), LineKind::Stray(line.into()));
         }
     }
 
     #[test]
     fn classifies_malformed() {
-        assert_eq!(classify_line(""), LineKind::Malformed("".to_string()));
-        assert_eq!(
-            classify_line("garbage"),
-            LineKind::Malformed("garbage".to_string())
-        );
         assert_eq!(
             classify_line("OK inf"),
             LineKind::Malformed("OK inf".to_string())

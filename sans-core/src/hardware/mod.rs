@@ -221,7 +221,7 @@ pub enum MonospaceEventKind {
 /// Fault details suitable for controller diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MonospaceFault {
-    /// The reader received a line outside the public protocol grammar.
+    /// The reader received an `OK ` reply without a finite reading.
     MalformedFrame(String),
     /// An ordinary command did not receive a response before its deadline.
     ReplyTimeout,
@@ -859,9 +859,9 @@ fn read_lines(
                                 kind: MonospaceEventKind::Pressure(mbar),
                             });
                     }
-                    LineKind::BadTelemetry(_) => {
+                    LineKind::Stray(_) => {
                         log::warn!(
-                            "Monospace epoch {} sent a pressure line without a reading: {frame:?}",
+                            "Monospace epoch {} dropped stray line {frame:?}",
                             epoch.get()
                         );
                     }
