@@ -52,6 +52,14 @@ _Avoid_: Fan, page fan
 The airflow actuator that holds back a turned page while the suction box descends.
 _Avoid_: Blower, positive-pressure pump
 
+**Machine preparation**:
+The operator-consented startup step that makes the machine ready to scan: Home, then Vacuum calibration with the suction box at the Home position.
+_Avoid_: Homing, startup, boot
+
+**Vacuum calibration**:
+The part of Machine preparation that measures how far the pressure drops when the vacuum runs with nothing sealed to the suction box, and how noisy that reading is, so pickup thresholds follow this machine instead of fixed values.
+_Avoid_: Pressure baseline, zeroing
+
 **Pressure baseline**:
 The pressure reference for one capture attempt, measured immediately before Touchdown after vacuum has been confirmed off for at least one second.
 _Avoid_: Ambient pressure, initial pressure
@@ -59,6 +67,14 @@ _Avoid_: Ambient pressure, initial pressure
 **Pressure drop**:
 The Pressure baseline minus a later pressure reading from the same capture attempt.
 _Avoid_: Absolute pressure, ambient differential
+
+**Unsealed drop**:
+How far the pressure falls when the vacuum runs with nothing sealed to the suction box: Vacuum calibration's own vacuum-off reading minus its vacuum-on reading. Pressure drops in capture attempts are compared against it.
+_Avoid_: Open-box drop, vacuum baseline
+
+**Sealed drop**:
+The Pressure drop with the vacuum running and a page sealed to the suction box, measured while Touchdown holds the page in a capture attempt whose page sealed. An attempt whose page never sealed has none.
+_Avoid_: Pickup threshold, seal reference
 
 **Vacuum-working threshold**:
 The minimum Pressure drop showing that the vacuum system is operating even when no page is sealed to the suction box.
@@ -93,7 +109,7 @@ A non-Stop pause after three confirmed pickup failures in which automatic scanni
 _Avoid_: Stopped state, Stop job
 
 **Position trust**:
-Whether the suction box's position can be used for absolute motion, based on fresh telemetry from the verified current connection reporting ODrive's Home reference and ready, error-free encoder feedback. Stop and Disarm do not erase that reference. Home is needed when the board cannot provide a valid homed reference.
+Whether the suction box's position can be used for absolute motion, based on fresh telemetry from the verified current connection reporting ODrive's Home reference and ready, error-free encoder feedback. Stop and Disarm do not erase that reference. Home is needed when the board cannot provide a valid homed reference; Machine preparation homes regardless.
 _Avoid_: Homed flag, homed boolean
 
 **Stop**:
