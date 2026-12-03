@@ -1074,6 +1074,12 @@ fn spawn_controller<Factory: MachineFactory>(
                     }
                     Inbox::Machine(MachineEvent::Lost(blocker)) => {
                         log::error!("Machine lost: {}", blocker.summary);
+                        // A scan cannot finish its capture or save without it.
+                        if matches!(state.workflow, Workflow::Scanning(_)) {
+                            let cause =
+                                StopCause::Uncertain(format!("Machine lost: {}", blocker.summary));
+                            lift.stop(Instant::now(), cause, &mut relays(&mut board));
+                        }
                         state.cameras_live = false;
                         state.set_setup(SetupState::Blocked {
                             reasons: vec![blocker],
@@ -1197,6 +1203,9 @@ impl CycleDriver<'_> {
 
     /// Feed the lift-axis samples that queued while this thread waited on a
     /// board reply, so the next lift request and readiness see a fresh one.
+    /// A touchscreen Stop latches at once, so the rest of this step cannot
+    /// start motion; it also waits first in `deferred`, where the main loop
+    /// switches off again whatever relays the step went on to switch on.
     /// Other messages wait in `deferred`. Returns the time after catching up.
     fn catch_up(&mut self) -> Instant {
         while let Ok(message) = self.inbox.try_recv() {
@@ -1205,6 +1214,12 @@ impl CycleDriver<'_> {
                     self.lift
                         .handle(Instant::now(), &event, &mut relays(self.board));
                     self.lift.apply(event);
+                }
+                Inbox::Intent(ControllerIntent::Stop) => {
+                    let cause = StopCause::Requested("touchscreen Stop".into());
+                    self.lift
+                        .stop(Instant::now(), cause, &mut relays(self.board));
+                    self.deferred.push_front(message);
                 }
                 other => self.deferred.push_back(other),
             }
