@@ -51,6 +51,10 @@ pub enum LineKind {
     Err(String),
     /// Unsolicited `PRESS <mbar>` line during streaming
     Telemetry(f32),
+    /// A `PRESS ` line without a finite reading, such as the firmware's
+    /// sensor-failure text. It is never a command reply, so it costs one
+    /// sample, not the connection.
+    BadTelemetry(String),
     /// Unsolicited `EVENT ...` line carrying a classified `EventKind`.
     /// `Unknown` retains the text after `EVENT `. Never a command reply.
     Event(EventKind),
@@ -64,7 +68,7 @@ pub fn classify_line(line: &str) -> LineKind {
     if let Some(rest) = line.strip_prefix("PRESS ") {
         return match parse_finite_pressure(rest) {
             Some(mbar) => LineKind::Telemetry(mbar),
-            None => LineKind::Malformed(line.to_string()),
+            None => LineKind::BadTelemetry(line.to_string()),
         };
     }
 
@@ -184,19 +188,22 @@ mod tests {
     }
 
     #[test]
+    fn classifies_press_lines_without_a_reading_as_bad_telemetry() {
+        for line in [
+            "PRESS not_a_number",
+            "PRESS NaN",
+            "PRESS 117 - startPressure failed: 0",
+        ] {
+            assert_eq!(classify_line(line), LineKind::BadTelemetry(line.into()));
+        }
+    }
+
+    #[test]
     fn classifies_malformed() {
-        assert_eq!(
-            classify_line("PRESS not_a_number"),
-            LineKind::Malformed("PRESS not_a_number".to_string())
-        );
         assert_eq!(classify_line(""), LineKind::Malformed("".to_string()));
         assert_eq!(
             classify_line("garbage"),
             LineKind::Malformed("garbage".to_string())
-        );
-        assert_eq!(
-            classify_line("PRESS NaN"),
-            LineKind::Malformed("PRESS NaN".to_string())
         );
         assert_eq!(
             classify_line("OK inf"),

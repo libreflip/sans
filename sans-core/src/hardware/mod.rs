@@ -859,6 +859,12 @@ fn read_lines(
                                 kind: MonospaceEventKind::Pressure(mbar),
                             });
                     }
+                    LineKind::BadTelemetry(_) => {
+                        log::warn!(
+                            "Monospace epoch {} sent a pressure line without a reading: {frame:?}",
+                            epoch.get()
+                        );
+                    }
                     LineKind::Event(EventKind::ButtonPressed) => {
                         if !events.send(MonospaceEvent {
                             epoch,

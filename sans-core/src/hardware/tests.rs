@@ -391,6 +391,35 @@ fn malformed_frame_poisons_the_connection() {
 }
 
 #[test]
+fn a_pressure_line_without_a_reading_costs_one_sample_not_the_connection() {
+    let (release_sender, release_receiver) = mpsc::channel();
+    let (host_reader, host, board_thread) = run_board(move |board| {
+        let mut reader = BufReader::new(board.try_clone().unwrap());
+        let mut writer = board;
+        acknowledge_readiness(&mut reader, &mut writer);
+        let mut command = String::new();
+        reader.read_line(&mut command).unwrap();
+        writer
+            .write_all(b"PRESS 117 - startPressure failed: 0\nOK\n")
+            .unwrap();
+        release_receiver.recv().unwrap();
+        command
+    });
+    let mut connection =
+        MonospaceClient::connect_streams(host_reader, host, Duration::from_millis(100)).unwrap();
+
+    connection.client.set_vacuum(true).unwrap();
+
+    assert!(connection.client.is_usable());
+    assert!(connection
+        .events
+        .recv_timeout(Duration::from_millis(50))
+        .is_err());
+    release_sender.send(()).unwrap();
+    assert_eq!(board_thread.join().unwrap(), "VACUUM ON\n");
+}
+
+#[test]
 fn empty_frame_poisons_the_connection() {
     let (host_reader, host, board_thread) = run_board(move |board| {
         let mut reader = BufReader::new(board.try_clone().unwrap());
