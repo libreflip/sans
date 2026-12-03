@@ -779,10 +779,11 @@ fn book_board() -> FakeFibre {
     board
 }
 
+/// The complete records in `scan.jsonl`; a line still being appended is skipped.
 fn attempt_log(directory: &std::path::Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(directory.join("scan.jsonl"))
-        .unwrap_or_default()
-        .lines()
+    let log = fs::read_to_string(directory.join("scan.jsonl")).unwrap_or_default();
+    log.split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
