@@ -1038,6 +1038,7 @@ fn spawn_controller<Factory: MachineFactory>(
                     | Inbox::Machine(MachineEvent::Pressure(mbar)) => {
                         // Every reading is kept; snapshots for it publish at
                         // the telemetry rate, so the next one carries the latest.
+                        log::debug!("pressure {mbar} mbar");
                         state.pressure_mbar = Some(mbar);
                         let changed = CycleDriver {
                             lift: &mut lift,
