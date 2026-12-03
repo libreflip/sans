@@ -69,11 +69,11 @@ The Pressure baseline minus a later pressure reading from the same capture attem
 _Avoid_: Absolute pressure, ambient differential
 
 **Unsealed drop**:
-The Pressure drop with the vacuum running and nothing sealed to the suction box, measured by Vacuum calibration.
+How far the pressure falls when the vacuum runs with nothing sealed to the suction box: Vacuum calibration's own vacuum-off reading minus its vacuum-on reading. Pressure drops in capture attempts are compared against it.
 _Avoid_: Open-box drop, vacuum baseline
 
 **Sealed drop**:
-The Pressure drop with the vacuum running and a page sealed to the suction box, measured in each capture attempt while Touchdown holds the page.
+The Pressure drop with the vacuum running and a page sealed to the suction box, measured while Touchdown holds the page in a capture attempt whose page sealed. An attempt whose page never sealed has none.
 _Avoid_: Pickup threshold, seal reference
 
 **Vacuum-working threshold**:
