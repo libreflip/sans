@@ -2896,6 +2896,7 @@ dependencies = [
  "ctrlc",
  "env_logger",
  "image",
+ "libc",
  "log",
  "nusb",
  "rscam",

@@ -9,7 +9,7 @@ use std::time::Duration;
 use sans_core::{
     CameraCaptureError, CameraRole, CapturePairMachine, CapturedFrame, FibreConnection,
     FibreOpener, MachineBoard, MachineEvent, MachineFactory, OpenRequest, OpenedBoard,
-    PreparedMachineProfile, RoleCamera, SetupBlocker, SetupDiagnostic,
+    PreparedMachineProfile, Relay, RoleCamera, SetupBlocker, SetupDiagnostic,
 };
 
 use super::core_support::fake_fibre::{FakeFibre, FakeOpener, IS_HOMED, TRAJECTORY_DONE};
@@ -159,6 +159,9 @@ impl FixtureFactory {
         board.settle_after_one_read.insert(11, 1);
         board.set_bool(IS_HOMED, false);
         board.set_bool(TRAJECTORY_DONE, true);
+        // Touchdown meets the book at -250 mm (8 mm per motor turn), so the
+        // Capture cycle reaches its press hold and captures there.
+        board.contact_turns = Some(-250.0 / 8.0);
         let calls = CaptureCalls::default();
         (
             Self::Scanner {
@@ -185,6 +188,18 @@ impl MachineBoard for QuietBoard {
     }
 
     fn set_light(&mut self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_relay(&mut self, _relay: Relay, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read_pressure(&mut self) -> Result<f32, String> {
+        Ok(1_000.0)
+    }
+
+    fn set_pressure_stream(&mut self, _on: bool) -> Result<(), String> {
         Ok(())
     }
 }

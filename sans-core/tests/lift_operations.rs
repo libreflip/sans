@@ -96,9 +96,14 @@ fn port<'a>(
 
 impl Rig {
     fn new(lift_axis: &str) -> Self {
+        Self::with_profile(&format!("{VALID_PROFILE}{lift_axis}"))
+    }
+
+    /// A rig for a whole Machine profile.
+    fn with_profile(profile: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sans.toml");
-        fs::write(&path, format!("{VALID_PROFILE}{lift_axis}")).unwrap();
+        fs::write(&path, profile).unwrap();
         let prepared = prepare_machine_profile(Some(&path)).unwrap();
         let profile = prepared.profile();
         let sign = match profile.odrive.lift_axis.as_ref().unwrap().direction {
@@ -1308,6 +1313,39 @@ fn contact_too_close_to_travel_for_a_hold_target_is_never_clamped() {
 }
 
 #[test]
+fn a_touchdown_may_start_above_the_travel_maximum_but_never_rises_past_its_start() {
+    // Home is 0 mm, above this profile's -20 mm travel maximum.
+    let lift_axis = LIFT_AXIS.replace("travel_maximum_mm = 0.0", "travel_maximum_mm = -20.0");
+    let mut rig = armed_with(&lift_axis);
+    let id = rig.start(touchdown(PRESS_A, None), Off).unwrap();
+    rig.axis(-5.0, -5.0, -PRESS_A);
+    rig.run_for(150);
+    assert_eq!(rig.ops.status(rig.now).latch, None);
+    rig.axis(-200.0, 0.0, -PRESS_A);
+    rig.run_for(150);
+    rig.axis(-200.4, 0.0, -1.9);
+    rig.run_for(150);
+    assert!(
+        matches!(rig.outcome(id), Some(LiftOutcome::Completed(Some(_)))),
+        "{:?}",
+        rig.outcome(id)
+    );
+
+    let mut runaway = armed_with(&lift_axis);
+    let id = runaway.start(touchdown(PRESS_A, None), Off).unwrap();
+    runaway.axis(1.0, 5.0, -PRESS_A);
+    runaway.run_for(50);
+    assert!(
+        matches!(
+            runaway.outcome(id),
+            Some(LiftOutcome::Fault(LiftFault::Stopped(_)))
+        ),
+        "{:?}",
+        runaway.outcome(id)
+    );
+}
+
+#[test]
 fn dropped_telemetry_during_touchdown_ends_in_stop_never_contact() {
     let mut rig = armed();
     let request = touchdown(PRESS_A, None);
@@ -1346,6 +1384,7 @@ fn page_turn_legs_follow_the_anchors_and_the_blower_cutoff_fires_once() {
     );
 
     for (next, vacuum) in [
+        (PageTurnLeg::ToClassificationStart, Unknown),
         (PageTurnLeg::ToWiggleStart, Unknown),
         (PageTurnLeg::Wiggle, Unknown),
         (PageTurnLeg::ToBlowerOn, Unknown),
@@ -1360,9 +1399,12 @@ fn page_turn_legs_follow_the_anchors_and_the_blower_cutoff_fires_once() {
             "{next:?}"
         );
     }
-    // -200.4 mm plus 65, 60, 80, 100 and 105% of 150 mm.
-    let legs = &rig.moves()[rig.moves().len() - 5..];
-    for (written, expected) in legs.iter().zip([-102.9, -110.4, -80.4, -50.4, -42.9]) {
+    // -200.4 mm plus 10, 65, 60, 80, 100 and 105% of 150 mm.
+    let legs = &rig.moves()[rig.moves().len() - 6..];
+    for (written, expected) in legs
+        .iter()
+        .zip([-185.4, -102.9, -110.4, -80.4, -50.4, -42.9])
+    {
         assert!(close(*written, expected), "{legs:?}");
     }
 
@@ -1957,8 +1999,12 @@ fn stop_during_torque_entry_discards_stages_even_after_the_late_reply() {
     }
     rig.settle();
     rig.run_for(25);
-    assert_eq!(rig.board.writes.len(), mark);
-    assert_eq!(rig.board.writes.last().unwrap().0, REQUESTED_STATE);
+    // No press stage follows the idle write; only, once idle, the restore
+    // of the board's own limits.
+    assert_eq!(
+        rig.write_order_since(mark),
+        vec![CONTROLLER_VEL_LIMIT, CURRENT_MODE_VEL_LIMIT, CURRENT_LIM]
+    );
     assert_eq!(rig.board.requested_states().last(), Some(&1));
     assert!(rig
         .f32_writes(INPUT_TORQUE)
@@ -1991,6 +2037,89 @@ fn torque_touchdown_defaults_to_the_lower_native_speed_limit() {
     rig.start(touchdown(PRESS_A, None), Off).unwrap();
     assert_eq!(rig.f32_writes(CONTROLLER_VEL_LIMIT).last(), Some(&0.5));
     assert_eq!(rig.f32_writes(INPUT_TORQUE).last(), Some(&-0.2));
+}
+
+#[test]
+fn the_profile_touchdown_speed_applies_unless_the_request_names_one() {
+    let profile = VALID_PROFILE.replace(
+        "touchdown_press_current_a = 2.0\n",
+        "touchdown_press_current_a = 2.0\ntouchdown_velocity_limit_mm_s = 4.0\n",
+    );
+    for (requested, turns_s) in [(None, 0.5), (Some(6.0), 0.75)] {
+        let mut rig = Rig::with_profile(&format!("{profile}{LIFT_AXIS}"));
+        home(&mut rig);
+        arm(&mut rig);
+        rig.start(touchdown(PRESS_A, requested), Off).unwrap();
+        // 8 mm per motor turn.
+        assert_eq!(
+            rig.f32_writes(CONTROLLER_VEL_LIMIT).last(),
+            Some(&turns_s),
+            "{requested:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stop_during_a_touchdown_restores_the_boards_own_limits_once_idle() {
+    let mut rig = armed();
+    let limiter = rig.board.writes_to(CURRENT_MODE_VEL_LIMIT).len();
+    rig.start(touchdown(PRESS_A, Some(4.0)), Off).unwrap();
+    rig.run_for(25);
+    assert_eq!(rig.f32_writes(CONTROLLER_VEL_LIMIT).last(), Some(&0.5));
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&PRESS_A));
+
+    rig.stop();
+    rig.run_for(50);
+
+    assert_eq!(rig.board.requested_states().last(), Some(&1), "idle first");
+    assert_eq!(rig.f32_writes(CONTROLLER_VEL_LIMIT).last(), Some(&1.0));
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&4.8));
+    let limiter_writes = rig.board.writes_to(CURRENT_MODE_VEL_LIMIT);
+    assert_eq!(
+        limiter_writes.len(),
+        limiter + 2,
+        "set for the press, then restored"
+    );
+    assert_eq!(limiter_writes.last(), Some(&vec![0]));
+    // Once: a quiet idle axis gets no more writes.
+    let writes = rig.board.writes.len();
+    rig.run_for(100);
+    assert_eq!(rig.board.writes.len(), writes);
+}
+
+#[test]
+fn restoring_the_boards_limits_on_request_waits_out_a_live_hold() {
+    let mut rig = touched_down();
+    let writes = rig.board.writes.len();
+    let mut link = port(&mut rig.engine, &mut rig.tickets, rig.now);
+    // The hold still presses in torque mode.
+    assert!(!rig.ops.restore_board_limits(&mut link));
+    drop(link);
+    rig.run_for(25);
+    assert_eq!(rig.board.writes.len(), writes);
+
+    // Lift-away returns to position control but keeps the press current.
+    let id = rig
+        .start(
+            MoveTo {
+                position_mm: -100.0,
+            },
+            Unknown,
+        )
+        .unwrap();
+    arrive(&mut rig);
+    assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&PRESS_A));
+    let mut link = port(&mut rig.engine, &mut rig.tickets, rig.now);
+    assert!(rig.ops.restore_board_limits(&mut link));
+    drop(link);
+    // No operation overlaps the restore.
+    assert_eq!(
+        rig.start(touchdown(PRESS_A, None), Off),
+        Err(LiftRejection::Busy)
+    );
+    rig.run_until(50, |rig| !rig.ops.restoring_board_limits());
+    assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&4.8));
 }
 
 #[test]

@@ -1,8 +1,10 @@
 //! Linux V4L2 adapters for the fixed Sans Camera profile.
 
+use std::fs;
 use std::io;
-use std::path::Path;
-use std::time::SystemTime;
+use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use rscam::{
     Camera, Config, CtrlData, IntervalInfo, ResolutionInfo, CID_AUTOGAIN, CID_AUTO_WHITE_BALANCE,
@@ -57,7 +59,7 @@ pub fn capture_configured_camera(
         CameraRole::Right => &prepared.profile().cameras.right,
     };
     let path = resolve_live_camera_identity(role, Path::new(&profile.identity))?;
-    let mut camera = V4lRoleCamera::open(role, &path, profile)?;
+    let mut camera = V4lRoleCamera::open(role, &path, profile, capture_limit(prepared))?;
     camera.capture().map_err(CameraDiagnosticError::from)
 }
 
@@ -77,8 +79,9 @@ impl MachineFactory for V4lCameraMachineFactory {
             Path::new(&cameras.left.identity),
             Path::new(&cameras.right.identity),
         )?;
-        let left = V4lRoleCamera::open(CameraRole::Left, &left_path, &cameras.left);
-        let right = V4lRoleCamera::open(CameraRole::Right, &right_path, &cameras.right);
+        let limit = capture_limit(prepared);
+        let left = V4lRoleCamera::open(CameraRole::Left, &left_path, &cameras.left, limit);
+        let right = V4lRoleCamera::open(CameraRole::Right, &right_path, &cameras.right, limit);
         let mut blockers = Vec::new();
         if let Err(blocker) = &left {
             blockers.push(blocker.clone());
@@ -105,11 +108,26 @@ impl MachineFactory for V4lCameraMachineFactory {
     }
 }
 
+/// The profile's `timeouts.camera_capture_ms`.
+fn capture_limit(prepared: &PreparedMachineProfile) -> Duration {
+    Duration::from_millis(prepared.profile().timeouts.camera_capture_ms)
+}
+
 struct V4lRoleCamera {
     role: CameraRole,
+    path: PathBuf,
+    profile: CameraRoleProfile,
+    capture_limit: Duration,
+    /// None after a failed frame; the next capture opens the device again.
+    stream: Option<Stream>,
+}
+
+/// One open, streaming device.
+struct Stream {
     backend: Camera,
-    rotation_degrees: u16,
-    crop: crate::CropGeometry,
+    /// rscam's own device handle, found in `/proc/self/fd`, so a capture can
+    /// wait for a frame with a time limit. rscam alone waits forever.
+    fd: RawFd,
 }
 
 impl V4lRoleCamera {
@@ -117,35 +135,49 @@ impl V4lRoleCamera {
         role: CameraRole,
         path: &Path,
         profile: &CameraRoleProfile,
+        capture_limit: Duration,
     ) -> Result<Self, SetupBlocker> {
-        let path_text = path.to_str().ok_or_else(|| {
-            SetupBlocker::new(format!(
-                "{role} Camera device path {} is not valid UTF-8",
-                path.display()
-            ))
-        })?;
-        let mut backend = Camera::new(path_text).map_err(|error| {
-            SetupBlocker::new(format!(
-                "{role} Camera device {} cannot be opened: {error}",
-                path.display()
-            ))
-        })?;
-        verify_fixed_profile(role, path, &backend)?;
-        apply_fixed_controls(role, path, &backend, profile)?;
-        let interval = select_interval(role, path, &backend)?;
-        backend.start(&capture_config(interval)).map_err(|error| {
-            SetupBlocker::new(format!(
-                "{role} Camera device {} rejected 3840x2160 MJPEG: {error}",
-                path.display()
-            ))
-        })?;
+        let stream = open_stream(role, path, profile)?;
         Ok(Self {
             role,
-            backend,
-            rotation_degrees: profile.rotation_degrees,
-            crop: profile.crop,
+            path: path.to_path_buf(),
+            profile: profile.clone(),
+            capture_limit,
+            stream: Some(stream),
         })
     }
+}
+
+/// Open the device, check and fix its profile and start streaming.
+fn open_stream(
+    role: CameraRole,
+    path: &Path,
+    profile: &CameraRoleProfile,
+) -> Result<Stream, SetupBlocker> {
+    let blocker = |detail: String| {
+        SetupBlocker::new(format!("{role} Camera device {} {detail}", path.display()))
+    };
+    let before = device_handles(path)
+        .map_err(|error| blocker(format!("cannot be found in /proc/self/fd: {error}")))?;
+    let path_text = path.to_str().ok_or_else(|| {
+        SetupBlocker::new(format!(
+            "{role} Camera device path {} is not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let mut backend =
+        Camera::new(path_text).map_err(|error| blocker(format!("cannot be opened: {error}")))?;
+    let after = device_handles(path)
+        .map_err(|error| blocker(format!("cannot be found in /proc/self/fd: {error}")))?;
+    let fd = opened_handle(&before, &after)
+        .ok_or_else(|| blocker("opened, but has no single new handle in /proc/self/fd".into()))?;
+    verify_fixed_profile(role, path, &backend)?;
+    apply_fixed_controls(role, path, &backend, profile)?;
+    let interval = select_interval(role, path, &backend)?;
+    backend
+        .start(&capture_config(interval))
+        .map_err(|error| blocker(format!("rejected 3840x2160 MJPEG: {error}")))?;
+    Ok(Stream { backend, fd })
 }
 
 impl RoleCamera for V4lRoleCamera {
@@ -154,8 +186,30 @@ impl RoleCamera for V4lRoleCamera {
     }
 
     fn capture(&mut self) -> Result<CapturedFrame, CameraCaptureError> {
-        let frame = capture_fresh_frame(|| self.backend.capture())
-            .map_err(|error| CameraCaptureError::acquisition(self.role, error.to_string()))?;
+        let stream = match &mut self.stream {
+            Some(stream) => stream,
+            stream => {
+                stream.insert(open_stream(self.role, &self.path, &self.profile).map_err(
+                    |blocker| CameraCaptureError::acquisition(self.role, blocker.summary),
+                )?)
+            }
+        };
+        let deadline = Instant::now() + self.capture_limit;
+        let frame = match capture_fresh_frame(|| {
+            wait_for_frame(stream.fd, deadline, self.capture_limit)?;
+            stream.backend.capture()
+        }) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // A Camera that stalled often recovers once reopened, and
+                // rscam cannot restart a stopped stream, so drop the device.
+                self.stream = None;
+                return Err(CameraCaptureError::acquisition(
+                    self.role,
+                    error.to_string(),
+                ));
+            }
+        };
         let captured_at = SystemTime::now();
         if frame.resolution != (FRAME_WIDTH, FRAME_HEIGHT) || frame.format != *MJPEG {
             return Err(CameraCaptureError::Profile {
@@ -188,13 +242,81 @@ impl RoleCamera for V4lRoleCamera {
             decoded.height(),
             decoded.into_raw(),
             captured_at,
-            self.rotation_degrees,
-            self.crop,
+            self.profile.rotation_degrees,
+            self.profile.crop,
         )
         .map_err(|error| CameraCaptureError::Geometry {
             role: self.role,
             detail: error.to_string(),
         })
+    }
+}
+
+/// Wait until the device has a frame to dequeue, or fail at `deadline`.
+fn wait_for_frame(fd: RawFd, deadline: Instant, limit: Duration) -> io::Result<()> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `poll` points at one valid pollfd for the length of the call.
+        match unsafe { libc::poll(&mut poll, 1, millis) } {
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("sent no frame within {} ms", limit.as_millis()),
+                ))
+            }
+            ready if ready > 0 => {
+                return if poll.revents & libc::POLLIN != 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "reported a device error (poll events {:#x})",
+                        poll.revents
+                    )))
+                };
+            }
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+/// The open handles in this process that point at `path`'s device. A handle
+/// that closes while the list is read is skipped.
+fn device_handles(path: &Path) -> io::Result<Vec<RawFd>> {
+    let device = fs::canonicalize(path)?;
+    let mut handles = Vec::new();
+    for entry in fs::read_dir("/proc/self/fd")? {
+        let entry = entry?;
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        if fs::read_link(entry.path()).is_ok_and(|target| target == device) {
+            handles.push(fd);
+        }
+    }
+    Ok(handles)
+}
+
+/// The one handle in `after` that was not in `before`.
+fn opened_handle(before: &[RawFd], after: &[RawFd]) -> Option<RawFd> {
+    let mut new = after.iter().filter(|fd| !before.contains(fd));
+    match (new.next(), new.next()) {
+        (Some(&fd), None) => Some(fd),
+        _ => None,
     }
 }
 
@@ -394,9 +516,42 @@ fn select_interval(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
     use rscam::{CtrlData, ResolutionInfo};
 
-    use super::{integer_value_problem, resolution_supported};
+    use super::{
+        device_handles, integer_value_problem, opened_handle, resolution_supported, wait_for_frame,
+    };
+
+    #[test]
+    fn a_frame_wait_ends_at_the_capture_limit() {
+        let (reader, _writer) = io::pipe().unwrap();
+        let limit = Duration::from_millis(20);
+        let error = wait_for_frame(reader.as_raw_fd(), Instant::now() + limit, limit).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "sent no frame within 20 ms");
+    }
+
+    #[test]
+    fn a_frame_wait_returns_once_the_device_is_readable() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"x").unwrap();
+        let limit = Duration::from_secs(5);
+        wait_for_frame(reader.as_raw_fd(), Instant::now() + limit, limit).unwrap();
+    }
+
+    #[test]
+    fn the_opened_device_handle_is_found_in_proc() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let before = device_handles(file.path()).unwrap();
+        let reopened = std::fs::File::open(file.path()).unwrap();
+        let after = device_handles(file.path()).unwrap();
+        assert_eq!(opened_handle(&before, &after), Some(reopened.as_raw_fd()));
+        assert_eq!(opened_handle(&after, &after), None);
+    }
 
     fn integer(minimum: i32, maximum: i32, step: i32) -> CtrlData {
         CtrlData::Integer {

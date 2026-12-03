@@ -103,7 +103,10 @@
 //! - Live hold: constant torque continues after completion. Hold depth limits
 //!   downward drift; it is never a deeper position target. Home and descents wait
 //!   for lift-away or Stop. Lift-away restores position control at the press current;
-//!   only the following motion restores the board's current limit. A completed hold
+//!   only the following motion restores the board's current limit. An idle axis,
+//!   as after Stop, gets the board's velocity limit, limiter and current limit
+//!   back through `RestoreLimits`; Exit asks for it outside an operation or
+//!   live hold. Operations are `Busy` while it is in flight. A completed hold
 //!   keeps monitoring travel and mode evidence. #60 must check contact detection,
 //!   actual stopping distance and whether the press current can lift the load.
 //! - Stop (reference): a Disarm, which floats the motor phases upstream. What
@@ -171,6 +174,8 @@ pub enum LiftRequest {
 /// Page-turn legs, each at a Machine-profile Lift percentage of the page width.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageTurnLeg {
+    /// Up to the classification-start percentage, where pickup is first checked.
+    ToClassificationStart,
     /// Up to the wiggle-start percentage.
     ToWiggleStart,
     /// Down by the wiggle-retreat percentage; the only descent allowed with vacuum on.
@@ -378,6 +383,10 @@ pub struct LiftOperations {
     /// The ODrive's own `current_lim`, read at connection. It is not re-read
     /// while a press limit may be in force, so it stays the value to restore.
     board_current_a: Option<f32>,
+    /// A torque press may have left the board's velocity limit and limiter
+    /// changed; the next Arm, Home or move, or a restore, writes them back.
+    pressed: bool,
+    restore: Restore,
     board_torque: crate::TorqueSettings,
     axis_index: u8,
     live_hold_limit_mm: Option<f32>,
@@ -440,6 +449,17 @@ struct Touchdown {
     cutoff_mm: Option<f32>,
 }
 
+/// Where giving the ODrive back the limits a Touchdown changed stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Restore {
+    /// None is in flight; one may be sent when something was changed.
+    Ready,
+    /// The `RestoreLimits` in flight.
+    InFlight(Ticket),
+    /// It failed in this epoch since the last press; no retry until either changes.
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Window {
     opened_at: Instant,
@@ -478,6 +498,8 @@ impl LiftOperations {
             applied_limit_a: None,
             press_limit: false,
             board_current_a: None,
+            pressed: false,
+            restore: Restore::Ready,
             board_torque: crate::TorqueSettings::default(),
             axis_index: profile.odrive.axis,
             live_hold_limit_mm: None,
@@ -505,7 +527,8 @@ impl LiftOperations {
         if self.latch.is_some() {
             return Err(LiftRejection::Latched);
         }
-        if self.active.is_some() {
+        // An operation never overlaps a restore of the board's own limits.
+        if self.active.is_some() || self.restoring_board_limits() {
             return Err(LiftRejection::Busy);
         }
         if !self.verified {
@@ -539,7 +562,7 @@ impl LiftOperations {
                     now,
                     post_turn_page_width_mm,
                     press_current_a.unwrap_or(self.motion.touchdown_press_current_a),
-                    velocity_limit_mm_s,
+                    velocity_limit_mm_s.or(self.motion.touchdown_velocity_limit_mm_s),
                     vacuum,
                 )?,
                 window: None,
@@ -682,6 +705,21 @@ impl LiftOperations {
         }
     }
 
+    /// Write back the ODrive limits a Touchdown changed, as before exit: from
+    /// idle or position control, never during an operation or a live hold.
+    /// An idle axis gets this by itself. True while that restore is in flight.
+    pub fn restore_board_limits(&mut self, link: &mut Port<'_>) -> bool {
+        if self.active.is_some() || self.live_hold_mm.is_some() || !self.verified {
+            return false;
+        }
+        self.request_restore(link)
+    }
+
+    /// Whether a restore of the ODrive's own limits is in flight.
+    pub fn restoring_board_limits(&self) -> bool {
+        matches!(self.restore, Restore::InFlight(_))
+    }
+
     /// The latest time `poll` must be called.
     pub fn next_wakeup(&self) -> Option<Instant> {
         self.active.as_ref().map(|active| active.deadline)
@@ -775,6 +813,7 @@ impl LiftOperations {
             .ok_or(LiftRejection::NoTouchdownPosition)?;
         let motion = &self.motion;
         let percent = match leg {
+            PageTurnLeg::ToClassificationStart => motion.classification_start_percent,
             PageTurnLeg::ToWiggleStart => motion.wiggle_start_percent,
             PageTurnLeg::Wiggle => motion.wiggle_start_percent - motion.wiggle_retreat_percent,
             PageTurnLeg::ToBlowerOn => motion.blower_on_percent,
@@ -929,7 +968,46 @@ impl LiftOperations {
         }
     }
 
+    /// Submit `RestoreLimits` unless one is in flight, it failed since the
+    /// last press, or nothing was changed. True while one is in flight.
+    fn request_restore(&mut self, link: &mut Port<'_>) -> bool {
+        let current_limit_a = self.board_current_a.filter(|_| self.press_limit);
+        match self.restore {
+            Restore::InFlight(_) => return true,
+            Restore::Failed => return false,
+            Restore::Ready if !(self.pressed || current_limit_a.is_some()) => return false,
+            Restore::Ready => {}
+        }
+        let command = LinkCommand::RestoreLimits { current_limit_a };
+        self.restore = link(command, Priority::Ordinary).map_or(Restore::Failed, Restore::InFlight);
+        self.restoring_board_limits()
+    }
+
+    /// Fold in the restore's result. No operation ran meanwhile: `start`
+    /// is `Busy` while a restore is in flight.
+    fn restore_finished(&mut self, result: &CommandResult) {
+        if *result != CommandResult::Completed {
+            log::warn!("cannot restore the ODrive limits a Touchdown changed: {result:?}");
+            self.restore = Restore::Failed;
+            return;
+        }
+        log::info!("ODrive limits a Touchdown changed are restored");
+        self.restore = Restore::Ready;
+        self.pressed = false;
+        if self.press_limit {
+            self.press_limit = false;
+            self.applied_limit_a = self.board_current_a;
+        }
+    }
+
     fn submit(&mut self, command: LinkCommand, priority: Priority, link: &mut Port<'_>) {
+        if matches!(command, LinkCommand::BeginTorquePress { .. }) {
+            self.pressed = true;
+            // A new press gets its own restore attempt.
+            if self.restore == Restore::Failed {
+                self.restore = Restore::Ready;
+            }
+        }
         let ticket = link(command, priority);
         if let Some(active) = self.active.as_mut() {
             active.ticket = ticket;
@@ -1025,6 +1103,7 @@ impl LiftOperations {
         if epoch_changed {
             // A new epoch never reuses the previous one's Disarm confirmation.
             self.stop_disarm = None;
+            self.restore = Restore::Ready;
             self.stop_confirmed_at = None;
             // The new gate idles the axis, and Arm resets the setpoint.
             self.live_hold_mm = None;
@@ -1053,6 +1132,9 @@ impl LiftOperations {
         result: &CommandResult,
         link: &mut Port<'_>,
     ) {
+        if self.restore == Restore::InFlight(ticket) {
+            return self.restore_finished(result);
+        }
         if self.stop_disarm == Some(ticket) {
             self.stop_disarm = None;
             if *result == CommandResult::Completed {
@@ -1092,6 +1174,13 @@ impl LiftOperations {
             }
             return self.submit_phase(now, link);
         }
+        // These restore position control and the press's velocity settings.
+        if matches!(
+            active.phase,
+            Phase::Arm | Phase::Home | Phase::Move { .. } | Phase::Cancel { .. }
+        ) {
+            self.pressed = false;
+        }
         if matches!(active.phase, Phase::Arm) {
             return self.finish(LiftOutcome::Completed(None));
         }
@@ -1117,6 +1206,15 @@ impl LiftOperations {
         let Some(values) = sample.fresh_values(now).cloned() else {
             return;
         };
+        // Once idle with no operation, as after a Stop, write back what a
+        // Touchdown changed so the board is left as Sans found it.
+        if self.verified
+            && self.active.is_none()
+            && self.live_hold_mm.is_none()
+            && values.axis_state == AxisState::Idle
+        {
+            self.request_restore(link);
+        }
         let holding = self.live_hold_mm.is_some();
         if values.encoder_error != 0 || !values.encoder_ready || !values.is_homed {
             self.clear_press_state();
@@ -1163,13 +1261,20 @@ impl LiftOperations {
                     Phase::Descend { .. } | Phase::Hold { .. } | Phase::Cancel { .. }
                 )
             });
+        // A Touchdown may start above the travel maximum, from Home, like a
+        // move whose target is inside travel; it must never rise past its start.
+        let upper_mm = match self.active.as_ref().map(|active| &active.phase) {
+            Some(Phase::Descend { touchdown, .. } | Phase::Hold { touchdown, .. }) => axis
+                .travel_maximum_mm
+                .max(touchdown.start_mm + axis.position_tolerance_mm),
+            _ => axis.travel_maximum_mm,
+        };
         if self.latch.is_none()
             && ((self.live_hold_mm.is_some()
                 && self
                     .live_hold_limit_mm
                     .is_some_and(|limit| position <= limit))
-                || (check_travel
-                    && (position < axis.travel_minimum_mm || position > axis.travel_maximum_mm)))
+                || (check_travel && (position < axis.travel_minimum_mm || position > upper_mm)))
         {
             return self.stop(
                 StopCause::Uncertain("lift motion left its travel or contact hold limit".into()),
@@ -1464,6 +1569,13 @@ fn sample_step(
             };
             if (contact.position_mm - touchdown.start_mm).abs() <= axis.touchdown_no_progress_mm {
                 return Step::Cancel(LiftFault::NoProgress);
+            }
+            // Outside travel there is no safe cancel either.
+            if contact.position_mm > axis.travel_maximum_mm {
+                return Step::Stop(format!(
+                    "contact at {} mm is above the travel maximum",
+                    contact.position_mm
+                ));
             }
             let limit_mm =
                 (contact.position_mm - axis.touchdown_hold_depth_mm).max(axis.travel_minimum_mm);

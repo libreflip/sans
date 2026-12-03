@@ -361,11 +361,11 @@ fn event_arriving_after_retirement_is_logged_but_not_forwarded() {
 }
 
 #[test]
-fn malformed_frame_poisons_the_connection() {
+fn unreadable_pressure_reply_poisons_the_connection() {
     let (host_reader, host, board_thread) = run_board(move |board| {
         let mut reader = BufReader::new(board.try_clone().unwrap());
         let mut writer = board;
-        for response in [b"OK\n".as_slice(), b"OK\n", b"not a frame\n"] {
+        for response in [b"OK\n".as_slice(), b"OK\n", b"OK not a frame\n"] {
             let mut command = String::new();
             reader.read_line(&mut command).unwrap();
             writer.write_all(response).unwrap();
@@ -375,8 +375,8 @@ fn malformed_frame_poisons_the_connection() {
         MonospaceClient::connect_streams(host_reader, host, Duration::from_millis(100)).unwrap();
 
     assert!(matches!(
-        connection.client.set_vacuum(true),
-        Err(HwError::MalformedFrame(frame)) if frame == "not a frame"
+        connection.client.press_once(),
+        Err(HwError::MalformedFrame(frame)) if frame == "OK not a frame"
     ));
     let event = connection
         .events
@@ -384,39 +384,39 @@ fn malformed_frame_poisons_the_connection() {
         .unwrap();
     assert_eq!(
         event.kind,
-        MonospaceEventKind::Fault(MonospaceFault::MalformedFrame("not a frame".into()))
+        MonospaceEventKind::Fault(MonospaceFault::MalformedFrame("OK not a frame".into()))
     );
     assert!(!connection.client.is_usable());
     board_thread.join().unwrap();
 }
 
 #[test]
-fn empty_frame_poisons_the_connection() {
+fn stray_lines_are_dropped_and_the_reply_still_arrives() {
+    let (release_sender, release_receiver) = mpsc::channel();
     let (host_reader, host, board_thread) = run_board(move |board| {
         let mut reader = BufReader::new(board.try_clone().unwrap());
         let mut writer = board;
-        for response in [b"OK\n".as_slice(), b"OK\n", b"\n"] {
-            let mut command = String::new();
-            reader.read_line(&mut command).unwrap();
-            writer.write_all(response).unwrap();
-        }
+        acknowledge_readiness(&mut reader, &mut writer);
+        let mut command = String::new();
+        reader.read_line(&mut command).unwrap();
+        writer
+            .write_all(b"PRESS 117 - startPressure failed: 0\n1035.88\nPRESS \n\nOK\n")
+            .unwrap();
+        release_receiver.recv().unwrap();
+        command
     });
     let mut connection =
         MonospaceClient::connect_streams(host_reader, host, Duration::from_millis(100)).unwrap();
 
-    assert!(matches!(
-        connection.client.set_vacuum(true),
-        Err(HwError::MalformedFrame(frame)) if frame.is_empty()
-    ));
-    assert_eq!(
-        connection
-            .events
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap()
-            .kind,
-        MonospaceEventKind::Fault(MonospaceFault::MalformedFrame(String::new()))
-    );
-    board_thread.join().unwrap();
+    connection.client.set_vacuum(true).unwrap();
+
+    assert!(connection.client.is_usable());
+    assert!(connection
+        .events
+        .recv_timeout(Duration::from_millis(50))
+        .is_err());
+    release_sender.send(()).unwrap();
+    assert_eq!(board_thread.join().unwrap(), "VACUUM ON\n");
 }
 
 #[test]
