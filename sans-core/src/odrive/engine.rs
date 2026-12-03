@@ -1940,7 +1940,7 @@ impl LinkEngine {
                     .ok_or("restoring limits needs a fresh sample")?
                     .values;
                 if values.axis_state != AxisState::Idle
-                    && values.control_mode == CONTROL_MODE_TORQUE_CONTROL
+                    && values.control_mode != CONTROL_MODE_POSITION_CONTROL
                 {
                     return Err("restoring limits needs an idle axis or position control".into());
                 }

@@ -1208,7 +1208,11 @@ impl LiftOperations {
         };
         // Once idle with no operation, as after a Stop, write back what a
         // Touchdown changed so the board is left as Sans found it.
-        if self.verified && self.active.is_none() && values.axis_state == AxisState::Idle {
+        if self.verified
+            && self.active.is_none()
+            && self.live_hold_mm.is_none()
+            && values.axis_state == AxisState::Idle
+        {
             self.request_restore(link);
         }
         let holding = self.live_hold_mm.is_some();
