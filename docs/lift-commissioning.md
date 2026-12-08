@@ -46,7 +46,7 @@ after contact and never extends beyond that boundary.
 
 ```sh
 mkdir -p crates/sans-core/test-results/commissioning
-cargo run -p sans-core --bin lift_diag --locked -- \
+cargo run -p sans-diag --bin lift_diag --locked -- \
   --config /path/to/sans.toml \
   --log crates/sans-core/test-results/commissioning/run-01.csv
 ```

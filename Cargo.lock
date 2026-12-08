@@ -2882,6 +2882,7 @@ dependencies = [
  "log",
  "pollster",
  "sans-core",
+ "sans-monospace",
  "serde_json",
  "tempfile",
 ]
@@ -2891,10 +2892,6 @@ name = "sans-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "clap",
- "csv",
- "ctrlc",
- "env_logger",
  "image",
  "libc",
  "log",
@@ -2902,11 +2899,35 @@ dependencies = [
  "rscam",
  "serde",
  "serde_json",
- "serialport",
  "tempfile",
  "thiserror 2.0.19",
  "toml 0.9.12+spec-1.1.0",
  "zune-jpeg",
+]
+
+[[package]]
+name = "sans-diag"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "csv",
+ "ctrlc",
+ "env_logger",
+ "image",
+ "sans-core",
+ "sans-monospace",
+ "serde",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "sans-monospace"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serialport",
+ "thiserror 2.0.19",
 ]
 
 [[package]]

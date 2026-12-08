@@ -6,7 +6,6 @@
 mod camera;
 mod config;
 mod controller;
-mod hardware;
 mod lift;
 mod odrive;
 mod stop;
@@ -31,11 +30,6 @@ pub use crate::controller::{
     ControllerMachine, ControllerSnapshot, Led, LiftAxisStatus, MachineBoard, MachineEvent,
     MachineFactory, MachineScreen, OpenedBoard, PageWidthEntry, Relay, ScanReadiness, ScanView,
     SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary,
-};
-pub use crate::hardware::{
-    ConnectionEpoch, HwError, MonospaceClient, MonospaceConnection, MonospaceEvent,
-    MonospaceEventKind, MonospaceEvents, MonospaceFault, MonospaceUrgentWriter,
-    MONOSPACE_BAUD_RATE,
 };
 pub use crate::lift::{
     LiftEvent, LiftFault, LiftOperations, LiftOutcome, LiftRejection, LiftRequest, LiftStatus,

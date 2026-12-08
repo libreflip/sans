@@ -111,7 +111,7 @@ remote_name=$program-dev
 if [ "$program" = sans ]; then
     package=sans
 else
-    package=sans-core
+    package=sans-diag
 fi
 
 # Quote one word for a POSIX shell.

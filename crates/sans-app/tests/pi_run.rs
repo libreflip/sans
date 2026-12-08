@@ -401,7 +401,7 @@ fn builds_release_binary_in_repository_root_and_uploads_it() {
 }
 
 #[test]
-fn diagnostic_binaries_build_from_core_and_run_without_a_desktop() {
+fn diagnostic_binaries_build_from_sans_diag_and_run_without_a_desktop() {
     for (binary, args) in [
         ("hw_diag", vec!["--port", "/dev/ttyACM0"]),
         (
@@ -422,7 +422,7 @@ fn diagnostic_binaries_build_from_core_and_run_without_a_desktop() {
             [
                 "build",
                 "--package",
-                "sans-core",
+                "sans-diag",
                 "--bin",
                 binary,
                 "--release",
