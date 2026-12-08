@@ -17,8 +17,8 @@ use sans_core::{
     bootstrap, CameraCaptureError, CameraRole, CapturePair, CapturePairError, CaptureStatus,
     CapturedFrame, ControllerHandle, ControllerIntent, ControllerMachine, ControllerSnapshot,
     CropGeometry, FibreOpener, Led, LinkPhase, MachineBoard, MachineEvent, MachineFactory,
-    MachineScreen, OpenedBoard, PreparedMachineProfile, Relay, ScanReadiness, SetupBlocker,
-    SetupDiagnostic, SetupState, StopCause, StopVerdict,
+    MachineScreen, OpenedBoard, PreparedMachineProfile, Relay, ScanBlock, ScanReadiness,
+    SetupBlocker, SetupDiagnostic, SetupState, StopCause, StopVerdict,
 };
 use support::fake_fibre::*;
 use support::{recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS};
@@ -509,40 +509,146 @@ fn start_creates_a_utc_scan_session_and_captures_its_canonical_pair_during_the_h
 }
 
 #[test]
-fn a_failed_capture_during_the_hold_stops_and_switches_the_light_off() {
-    let started = start(book_board(), vec![failed()]);
+fn a_failed_capture_lifts_clear_blocks_and_retry_capture_keeps_the_sequence_pair() {
+    // The retried attempt's vacuum never works, so it blocks again after capturing.
+    let started = start(book_board(), vec![failed(), pair(7)]);
     home(&started);
     ready(&started, 200);
 
     started.send(ControllerIntent::Start);
-    let stopped = started.until(|snapshot| snapshot.stop.is_some());
+    let blocked = started.until(|snapshot| {
+        snapshot.stop.is_some() || scanning(snapshot).is_some_and(|view| view.blocked.is_some())
+    });
 
-    // Only Stop releases the Touchdown hold.
-    let cause = stopped.stop.unwrap().cause;
+    assert_eq!(blocked.stop, None, "a clean Camera failure is not a Stop");
+    let view = scanning(&blocked).unwrap();
+    assert_eq!(view.blocked, Some(ScanBlock::Capture));
     assert!(
-        matches!(&cause, StopCause::Uncertain(reason) if reason.contains("Capture pair failed")),
-        "{cause:?}"
+        matches!(&view.capture.status, CaptureStatus::Blocked { reason }
+            if reason.contains("Capture pair failed")),
+        "{:?}",
+        view.capture.status
     );
-    started.until(|_| started.log().contains(&"LIGHT OFF".to_string()));
+    assert_eq!((view.left_sequence, view.attempt), (0, 1));
+    let directory = view.directory.clone();
+    started.until(|_| commands(&started).contains(&"LIGHT OFF".to_string()));
     let log = commands(&started);
     let position = |command: &str| log.iter().position(|entry| entry == command);
-    let (Some(capture), Some(press)) = (position("session capture"), position("PRESS?")) else {
-        panic!("no capture or baseline in {log:?}");
-    };
-    assert!(capture > press, "{log:?}");
-    // Once idle after the Stop, the board gets back the current limit the
-    // press lowered, and the velocity limiter it enabled.
-    let restored = || {
-        let board = started.opener.board.lock().unwrap();
-        let current = board.writes_to(CURRENT_LIM).last().cloned();
-        let limiter = board.writes_to(CURRENT_MODE_VEL_LIMIT).last().cloned();
-        current == Some(4.8f32.to_le_bytes().to_vec()) && limiter == Some(vec![0])
-    };
-    let deadline = Instant::now() + GATE_WAIT;
-    while !restored() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
+    assert!(position("ALL OFF") > position("session capture"), "{log:?}");
+    // The box lifted 10% of 200 mm off the contact height.
+    let lifted = started
+        .opener
+        .board
+        .lock()
+        .unwrap()
+        .writes_to(INPUT_POS)
+        .into_iter()
+        .map(|payload| 8.0 * f32::from_le_bytes(payload.try_into().unwrap()))
+        .any(|target| (target - (CONTACT_MM + 20.0)).abs() < 0.01);
+    assert!(lifted);
+
+    started.send(ControllerIntent::RetryCapture);
+    let again = started.until(|snapshot| {
+        scanning(snapshot).is_some_and(|view| view.attempt == 2 && view.blocked.is_some())
+    });
+    let view = scanning(&again).unwrap();
+    assert_eq!(view.blocked, Some(ScanBlock::Other), "now a vacuum fault");
+    assert_eq!(view.left_sequence, 0);
+    started.until(|_| attempt_log(&directory).len() == 2);
+    let log = attempt_log(&directory);
+    assert_eq!(
+        (log[0]["result"].as_str(), log[0]["attempt"].as_u64()),
+        (Some("failed"), Some(1))
+    );
+    assert_eq!(
+        (log[1]["result"].as_str(), log[1]["attempt"].as_u64()),
+        (Some("vacuum_fault"), Some(2))
+    );
+    let light_ons = commands(&started)
+        .iter()
+        .filter(|command| *command == "LIGHT ON")
+        .count();
+    assert_eq!(light_ons, 2, "Retry Capture switches the light back on");
+}
+
+#[test]
+fn abort_book_parks_disarms_and_shows_book_aborted() {
+    let started = start(book_board(), vec![pair(7)]);
+    home(&started);
+    ready(&started, 200);
+    started.send(ControllerIntent::Start);
+    let blocked =
+        started.until(|snapshot| scanning(snapshot).is_some_and(|view| view.blocked.is_some()));
+    let directory = scanning(&blocked).unwrap().directory.clone();
+
+    started.send(ControllerIntent::AbortBook);
+    let aborted =
+        started.until(|snapshot| matches!(snapshot.screen, MachineScreen::BookAborted { .. }));
+
+    assert_eq!(
+        aborted.screen,
+        MachineScreen::BookAborted {
+            directory: directory.clone()
+        }
+    );
+    assert_eq!(aborted.stop, None);
+    let board = started.opener.board.lock().unwrap();
+    assert_eq!(
+        board.requested_states().last(),
+        Some(&1),
+        "disarmed after parking"
+    );
+    let parked = board
+        .writes_to(INPUT_POS)
+        .last()
+        .map(|payload| f32::from_le_bytes(payload.clone().try_into().unwrap()));
+    assert_eq!(parked, Some(0.0), "parked at the top of travel");
+    drop(board);
+    assert!(!directory.join("0000.jpg").exists());
+
+    // The green button starts the next book.
+    started.press_button();
+    started.until(|snapshot| matches!(snapshot.screen, MachineScreen::PageWidth(_)));
+}
+
+#[test]
+fn a_failed_save_blocks_after_the_turn_and_retry_save_writes_the_same_pages() {
+    let started = start(book_board(), vec![pair(7), pair(8), pair(9)]);
+    *started.vacuum_drop.lock().unwrap() = 2.0;
+    home(&started);
+    ready(&started, 200);
+    started.send(ControllerIntent::Start);
+    let snapshot = started.until(|snapshot| scanning(snapshot).is_some());
+    let directory = scanning(&snapshot).unwrap().directory.clone();
+    // A directory at the Right page's final path fails the save.
+    fs::create_dir(directory.join("0001.jpg")).unwrap();
+
+    let blocked = started.until(|snapshot| {
+        snapshot.stop.is_some() || scanning(snapshot).is_some_and(|view| view.blocked.is_some())
+    });
+    assert_eq!(blocked.stop, None);
+    let view = scanning(&blocked).unwrap();
+    assert_eq!(view.blocked, Some(ScanBlock::Save));
+    assert_eq!(view.left_sequence, 0, "not advanced");
+    assert_eq!(
+        view.capture.latest_complete_pair.as_deref(),
+        Some(&pair(7).unwrap()),
+        "the canonical pair is kept"
+    );
+
+    fs::remove_dir(directory.join("0001.jpg")).unwrap();
+    started.send(ControllerIntent::RetrySave);
+    started.until(|snapshot| scanning(snapshot).is_some_and(|view| view.left_sequence == 2));
+
+    for sequence in ["0000", "0001"] {
+        let bytes = fs::read(directory.join(format!("{sequence}.jpg"))).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert!(i16::from(image.get_pixel(0, 0)[0]).abs_diff(7) <= 2);
     }
-    assert!(restored());
+    let log = attempt_log(&directory);
+    let results: Vec<_> = log.iter().map(|line| line["result"].clone()).collect();
+    assert_eq!(results, ["failed", "turned"]);
+    assert!(log.iter().all(|line| line["left_sequence"] == 0));
 }
 
 #[test]

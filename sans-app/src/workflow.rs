@@ -1,14 +1,16 @@
-//! Workflow screens: Home consent, Homing, Idle, page-width entry, Ready and
-//! the running Scan session.
+//! Workflow screens: Home consent, Homing, Idle, page-width entry, Ready,
+//! the running Scan session and Book aborted.
 //!
 //! Every screen keeps Stop first in the fixed action bar. The page-width
 //! draft is the only state held here; the controller checks the value.
 
+use std::path::Path;
 use std::time::Duration;
 
 use eframe::egui;
 use sans_core::{
-    ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanView, StopStatus,
+    ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanBlock, ScanView,
+    StopStatus,
 };
 
 use crate::preview::{render_four_views, PreviewTextures};
@@ -248,7 +250,11 @@ pub(crate) fn show_scanning(
     let (status, colour) = match &capture.status {
         sans_core::CaptureStatus::Capturing => ("Scanning: capturing", egui::Color32::LIGHT_BLUE),
         sans_core::CaptureStatus::Ready => ("Scanning", egui::Color32::LIGHT_GREEN),
-        sans_core::CaptureStatus::Blocked { .. } => ("Scan blocked", egui::Color32::LIGHT_RED),
+        sans_core::CaptureStatus::Blocked { .. } => match view.blocked {
+            Some(ScanBlock::Capture) => ("Capture blocked", egui::Color32::LIGHT_RED),
+            Some(ScanBlock::Save) => ("Save blocked", egui::Color32::LIGHT_RED),
+            _ => ("Scan blocked", egui::Color32::LIGHT_RED),
+        },
     };
     let header = stop_header(stop).unwrap_or_else(|| {
         Header::new(status, colour).warning_tag(
@@ -263,18 +269,34 @@ pub(crate) fn show_scanning(
         ui,
         header,
         |ui| {
-            result = stop_actions(ui, handle, stop, |ui| {
-                match &capture.status {
-                    sans_core::CaptureStatus::Capturing => {
-                        screen::action_indicator(ui, "Capturing...");
-                    }
-                    sans_core::CaptureStatus::Ready => screen::action_indicator(ui, "Scanning..."),
-                    sans_core::CaptureStatus::Blocked { .. } => {
-                        // A status in the action's place; #28 adds recovery.
-                        ui.add_enabled_ui(false, |ui| screen::action_button(ui, "Scan blocked"));
-                    }
+            let mut actions = Ok(());
+            result = stop_actions(ui, handle, stop, |ui| match &capture.status {
+                sans_core::CaptureStatus::Capturing => {
+                    screen::action_indicator(ui, "Capturing...");
                 }
-            });
+                sans_core::CaptureStatus::Ready => screen::action_indicator(ui, "Scanning..."),
+                sans_core::CaptureStatus::Blocked { .. } => {
+                    actions = match view.blocked {
+                        Some(ScanBlock::Capture) => intent_action(
+                            ui,
+                            handle,
+                            "Retry Capture",
+                            ControllerIntent::RetryCapture,
+                        ),
+                        Some(ScanBlock::Save) => {
+                            intent_action(ui, handle, "Retry Save", ControllerIntent::RetrySave)
+                        }
+                        _ => Ok(()),
+                    }
+                    .and(intent_action(
+                        ui,
+                        handle,
+                        "Abort Book",
+                        ControllerIntent::AbortBook,
+                    ));
+                }
+            })
+            .and(actions);
             exit(ui);
         },
         |ui, viewport_height| {
@@ -294,6 +316,28 @@ pub(crate) fn show_scanning(
             ));
             if let sans_core::CaptureStatus::Blocked { reason } = &capture.status {
                 ui.colored_label(egui::Color32::LIGHT_RED, reason);
+                match view.blocked {
+                    Some(ScanBlock::Capture) => {
+                        ui.label(
+                            "The suction box lifted clear and the airflow is off. \
+                             Check the Cameras, then press Retry Capture, or Abort Book.",
+                        );
+                    }
+                    Some(ScanBlock::Save) => {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "The page has already turned. Do not turn it back and do not \
+                             close Sans: these pages are only in memory until Retry Save \
+                             succeeds.",
+                        );
+                        ui.label(
+                            "Free up or fix the storage, then press Retry Save, or Abort Book.",
+                        );
+                    }
+                    _ => {
+                        ui.label("Press Abort Book to end this Scan session.");
+                    }
+                }
             }
             if let Some(warning) = &capture.preview_warning {
                 ui.colored_label(egui::Color32::YELLOW, warning);
@@ -304,6 +348,38 @@ pub(crate) fn show_scanning(
                     ui.label("No complete Capture pair yet.");
                 }
             }
+        },
+    );
+    result
+}
+
+pub(crate) fn show_book_aborted(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+    stop: Option<&StopStatus>,
+    directory: &Path,
+    exit: impl FnOnce(&mut egui::Ui),
+) -> Result<(), ControllerClosed> {
+    let mut result = Ok(());
+    screen::show(
+        ui,
+        stop_header(stop).unwrap_or_else(|| Header::new("Book aborted", egui::Color32::LIGHT_RED)),
+        |ui| {
+            let mut actions = Ok(());
+            result = stop_actions(ui, handle, stop, |ui| {
+                actions = intent_action(ui, handle, "New Book", ControllerIntent::NewBook);
+            })
+            .and(actions);
+            exit(ui);
+        },
+        |ui, _| {
+            show_stop(ui, stop);
+            ui.label("This book is incomplete. The Capture cycle in progress was discarded.");
+            ui.label(format!(
+                "Pages saved before the abort are in {}",
+                directory.display()
+            ));
+            ui.label("Press New Book or the green button to scan another book.");
         },
     );
     result

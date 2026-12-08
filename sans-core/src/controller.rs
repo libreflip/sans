@@ -31,6 +31,8 @@ use machine::{setup_state, spawn_machine, MachineRequest};
 use persist::SaveRequest;
 use workflow::{create_session_directory, ScanSession, Workflow};
 
+use cycle::Step;
+
 /// Telemetry-only snapshot changes publish at most four times a second.
 const TELEMETRY_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 /// How long Exit waits for the ODrive to get back the limits a Touchdown changed.
@@ -38,10 +40,12 @@ const EXIT_RESTORE_WAIT: Duration = Duration::from_millis(500);
 
 /// The complete set of UI-to-controller actions.
 ///
-/// `Home` is the only intent that moves the lift axis, and only with the
-/// operator's explicit consent. No intent arms or moves it otherwise. Only
-/// `ClearStop` clears its errors, and only after a Confirmed Stop. The
-/// physical button sends `NewBook`, `Start` or `Stop` by state.
+/// `Home` moves the lift axis only with the operator's explicit consent.
+/// Otherwise only a Scan session moves it: `Start`, `RetryCapture` and
+/// `RetrySave` run its Capture cycle and `AbortBook` parks it. No intent
+/// arms or moves it directly. Only `ClearStop` clears its errors, and only
+/// after a Confirmed Stop. The physical button sends `NewBook`, `Start` or
+/// `Stop` by state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControllerIntent {
     /// Latch Stop: urgently disarm the lift axis and switch Monospace `ALL OFF`.
@@ -61,6 +65,13 @@ pub enum ControllerIntent {
     },
     /// Create the Scan session from Ready and capture its first pair.
     Start,
+    /// From Capture blocked: run the Capture cycle's attempt again.
+    RetryCapture,
+    /// From Save blocked: write the same Page records again, then go on.
+    RetrySave,
+    /// From a blocked Scan session: discard the uncommitted Capture cycle,
+    /// park and disarm when that is safe, and end the session.
+    AbortBook,
     /// End the current lift-axis connection and run the connection gate once more.
     ReconnectLiftAxis,
     /// Terminate the controller without starting more Machine work.
@@ -195,6 +206,20 @@ pub enum CaptureStatus {
     },
 }
 
+/// Why a Scan session is blocked, which picks its recovery. Abort Book is
+/// always offered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanBlock {
+    /// Nothing to retry, such as a pickup failure or a failed session start.
+    Other,
+    /// A Camera failed during the hold; the suction box lifted clear and
+    /// the relays are confirmed off. Retry Capture is offered.
+    Capture,
+    /// The page turned but its Page records could not be saved. The
+    /// canonical Capture pair is kept in memory; Retry Save is offered.
+    Save,
+}
+
 /// Capture state and the latest complete pair suitable for presentation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CapturePreview {
@@ -234,6 +259,8 @@ pub struct ScanView {
     pub attempt: u32,
     /// Capture state and the canonical Capture pair, once acquired.
     pub capture: CapturePreview,
+    /// Why the session is blocked, when its capture status is blocked.
+    pub blocked: Option<ScanBlock>,
 }
 
 /// The status LED colour, projected from the workflow.
@@ -271,6 +298,11 @@ pub enum MachineScreen {
     },
     /// A Scan session is running.
     Scanning(ScanView),
+    /// Abort Book ended the Scan session; the book is incomplete.
+    BookAborted {
+        /// The Scan session directory, with whatever was saved before.
+        directory: PathBuf,
+    },
     /// The controller accepted `Exit` and has stopped processing intents.
     Exited,
 }
@@ -821,7 +853,10 @@ fn spawn_controller<Factory: MachineFactory>(
                     Inbox::Intent(ControllerIntent::NewBook) => {
                         if !matches!(
                             state.workflow,
-                            Workflow::Idle | Workflow::PageWidth { .. } | Workflow::Ready { .. }
+                            Workflow::Idle
+                                | Workflow::PageWidth { .. }
+                                | Workflow::Ready { .. }
+                                | Workflow::BookAborted { .. }
                         ) {
                             continue;
                         }
@@ -883,18 +918,7 @@ fn spawn_controller<Factory: MachineFactory>(
                                     &profile.profile().pickup,
                                 );
                                 // The light and the pressure stream run for the whole session.
-                                let lit = match board.as_mut() {
-                                    None => Err("no Monospace connection".to_string()),
-                                    Some(board) => board
-                                        .set_light(true)
-                                        .map_err(|error| format!("LIGHT ON failed: {error}"))
-                                        .and_then(|()| {
-                                            state.light_lit = true;
-                                            board.set_pressure_stream(true).map_err(|error| {
-                                                format!("PRESS START failed: {error}")
-                                            })
-                                        }),
-                                };
+                                let lit = light_session(&mut board, &mut state.light_lit);
                                 if let Err(error) = &lit {
                                     log::error!("Scan session start failed: {error}");
                                     session.capture = CaptureStatus::Blocked {
@@ -918,6 +942,75 @@ fn spawn_controller<Factory: MachineFactory>(
                             }
                             .drive(&mut state.workflow, Input::Begin);
                         }
+                        if !state.publish(&mut lift, &mut board) {
+                            return;
+                        }
+                    }
+                    Inbox::Intent(
+                        intent @ (ControllerIntent::RetryCapture | ControllerIntent::RetrySave),
+                    ) => {
+                        state.reconcile(&lift, board.is_some());
+                        let (wanted, input) = match intent {
+                            ControllerIntent::RetryCapture => (ScanBlock::Capture, Input::RetryCapture),
+                            _ => (ScanBlock::Save, Input::RetrySave),
+                        };
+                        let Workflow::Scanning(session) = &mut state.workflow else {
+                            continue;
+                        };
+                        if session.blocked() != Some(wanted) || capturing.is_some() {
+                            log::warn!("ignored {intent:?}: the session is not blocked for it");
+                            continue;
+                        }
+                        // The block switched the light and the pressure stream off.
+                        match light_session(&mut board, &mut state.light_lit) {
+                            Err(reason) => {
+                                log::error!("{intent:?} failed: {reason}");
+                                session.capture = CaptureStatus::Blocked { reason };
+                            }
+                            Ok(()) => {
+                                CycleDriver {
+                                    lift: &mut lift,
+                                    board: &mut board,
+                                    machine: &machine,
+                                    capturing: &mut capturing,
+                                    within: command_ms,
+                                    inbox: &inbox,
+                                    deferred: &mut deferred,
+                                }
+                                .drive(&mut state.workflow, input);
+                            }
+                        }
+                        if !state.publish(&mut lift, &mut board) {
+                            return;
+                        }
+                    }
+                    Inbox::Intent(ControllerIntent::AbortBook) => {
+                        state.reconcile(&lift, board.is_some());
+                        let blocked = matches!(&state.workflow, Workflow::Scanning(session)
+                            if session.blocked().is_some());
+                        if !blocked || capturing.is_some() {
+                            log::warn!("ignored AbortBook: the session is not blocked");
+                            continue;
+                        }
+                        // Park only with Position trust; otherwise just end the session.
+                        let trusted = lift.ops.status(Instant::now()).position_trusted;
+                        let park_mm = profile
+                            .profile()
+                            .odrive
+                            .lift_axis
+                            .as_ref()
+                            .filter(|_| trusted)
+                            .map(|axis| axis.travel_maximum_mm);
+                        CycleDriver {
+                            lift: &mut lift,
+                            board: &mut board,
+                            machine: &machine,
+                            capturing: &mut capturing,
+                            within: command_ms,
+                            inbox: &inbox,
+                            deferred: &mut deferred,
+                        }
+                        .drive(&mut state.workflow, Input::Abort { park_mm });
                         if !state.publish(&mut lift, &mut board) {
                             return;
                         }
@@ -1198,6 +1291,12 @@ impl CycleDriver<'_> {
                 }
             }
         }
+        if session.cycle.step == Step::Aborted {
+            log::info!("Book aborted in {}", session.directory.display());
+            let directory = session.directory.clone();
+            *workflow = Workflow::BookAborted { directory };
+            return true;
+        }
         changed
     }
 
@@ -1355,6 +1454,9 @@ impl Projection {
                 page_width_mm: *page_width_mm,
                 notice: notice.clone(),
             },
+            Workflow::BookAborted { directory } => MachineScreen::BookAborted {
+                directory: directory.clone(),
+            },
             Workflow::Scanning(session) => MachineScreen::Scanning(ScanView {
                 directory: session.directory.clone(),
                 page_width_mm: session.page_width_mm,
@@ -1362,6 +1464,7 @@ impl Projection {
                 left_sequence: session.left_sequence,
                 right_sequence: session.left_sequence + 1,
                 attempt: session.attempt,
+                blocked: session.blocked(),
                 capture: capture_preview_state(
                     session.capture.clone(),
                     session
@@ -1421,6 +1524,20 @@ impl ScanReadiness {
     fn is_enabled(&self) -> bool {
         *self == Self::Enabled
     }
+}
+
+/// Switch the capture light and the pressure stream on for a Scan session.
+fn light_session(board: &mut Option<Box<dyn MachineBoard>>, lit: &mut bool) -> Result<(), String> {
+    let Some(board) = board.as_mut() else {
+        return Err("no Monospace connection".into());
+    };
+    board
+        .set_light(true)
+        .map_err(|error| format!("LIGHT ON failed: {error}"))?;
+    *lit = true;
+    board
+        .set_pressure_stream(true)
+        .map_err(|error| format!("PRESS START failed: {error}"))
 }
 
 /// The board's `ALL OFF` port, or a failure when no board is open.
