@@ -60,7 +60,7 @@ impl Harness {
             cross_writes_binary: true,
             built_binary: fake_app(0),
         };
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/pi-run");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pi-run");
         fs::create_dir_all(harness.repo().join("scripts")).unwrap();
         fs::copy(&script, harness.repo().join("scripts/pi-run")).unwrap();
         for dir in [

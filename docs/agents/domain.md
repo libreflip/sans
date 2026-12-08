@@ -17,6 +17,9 @@ If these files don't exist, proceed silently. Don't flag their absence or sugges
 ├── docs/adr/
 │   ├── 0001-example-decision.md
 │   └── 0002-another-decision.md
+├── crates/
+│   ├── sans-app/
+│   └── sans-core/
 ├── sans-core/
 ├── sans-ctrl/
 ├── sans-server/
