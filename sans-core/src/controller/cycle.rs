@@ -605,8 +605,9 @@ pub(super) struct Classifier {
     dwelling: bool,
     /// Whether any reading arrived during the dwell.
     dwell_readings: bool,
-    /// Sum and count of the dwell's drops from acquisition on.
-    sealed: Option<(f32, u32)>,
+    /// Once acquired: the confirming drop, then the sum and count of the
+    /// dwell's drops after it.
+    sealed: Option<(f32, f32, u32)>,
     weak_run: u32,
     strong_run: u32,
     unsealed_run: u32,
@@ -637,14 +638,14 @@ impl Classifier {
         }
         if self.dwelling {
             self.dwell_readings = true;
-            if let Some((sum, count)) = &mut self.sealed {
+            if let Some((_, sum, count)) = &mut self.sealed {
                 *sum += drop_mbar;
                 *count += 1;
                 return None;
             }
             self.strong_run = run(self.strong_run, drop_mbar >= self.pickup_mbar);
             if self.strong_run >= self.needed {
-                self.sealed = Some((drop_mbar, 1));
+                self.sealed = Some((drop_mbar, 0.0, 0));
                 return Some(Verdict::Acquired);
             }
             return None;
@@ -655,10 +656,14 @@ impl Classifier {
     }
 
     /// End the dwell: whether any reading arrived, and the Sealed drop if
-    /// the page was acquired.
+    /// the page was acquired: the mean of the rest of the dwell, or the
+    /// confirming drop if no reading followed it.
     pub(super) fn end_dwell(&mut self) -> (bool, Option<f32>) {
         self.dwelling = false;
-        let sealed = self.sealed.map(|(sum, count)| sum / count as f32);
+        let sealed = self.sealed.map(|(confirming, sum, count)| match count {
+            0 => confirming,
+            count => sum / count as f32,
+        });
         (self.dwell_readings, sealed)
     }
 
@@ -877,13 +882,18 @@ mod tests {
     }
 
     #[test]
-    fn the_sealed_drop_is_the_mean_of_the_dwell_from_acquisition() {
+    fn the_sealed_drop_is_the_mean_of_the_dwell_after_acquisition() {
         let mut classifier = classifier();
-        verdicts(&mut classifier, &[0.9, 2.0, 2.0, 2.0, 3.0, 1.0]);
+        // The confirming 1.3 is left out: the rest of the dwell averages 2.0.
+        verdicts(&mut classifier, &[0.9, 2.0, 2.0, 1.3, 3.0, 1.0]);
 
         assert_eq!(classifier.end_dwell(), (true, Some(2.0)));
         // After the dwell, readings no longer move the Sealed drop or acquire.
         assert_eq!(verdicts(&mut classifier, &[9.0; 3]), []);
+        // Acquired on the dwell's last reading: the confirming drop stands in.
+        let mut late = self::classifier();
+        verdicts(&mut late, &[1.3, 1.3, 1.7]);
+        assert_eq!(late.end_dwell(), (true, Some(1.7)));
     }
 
     #[test]
