@@ -40,7 +40,7 @@ const CAMERA_FRAME_HEIGHT: u32 = 2160;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineProfile {
-    /// On-disk schema version. This build accepts only version 4.
+    /// On-disk schema version. This build accepts only version 5.
     pub schema_version: u32,
     /// Absolute or profile-relative root for Scan session directories.
     pub data_root: PathBuf,
