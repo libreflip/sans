@@ -6,8 +6,8 @@
 mod camera;
 mod config;
 mod controller;
+mod device_values;
 mod lift;
-mod odrive;
 mod stop;
 
 #[cfg(target_os = "linux")]
@@ -31,14 +31,9 @@ pub use crate::controller::{
     MachineFactory, MachineScreen, OpenedBoard, PageWidthEntry, Relay, ScanReadiness, ScanView,
     SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary,
 };
+pub use crate::device_values::link_settings;
 pub use crate::lift::{
     LiftEvent, LiftFault, LiftOperations, LiftOutcome, LiftRejection, LiftRequest, LiftStatus,
     LinkPort, OperationId, PageTurnLeg, StopCause, StopEvidence, TouchdownHold, VacuumEvidence,
-};
-pub use crate::odrive::{
-    spawn_link, AxisState, CommandResult, DiscoveryRecord, FibreConnection, FibreOpener,
-    LinkClosed, LinkCommand, LinkConfig, LinkEngine, LinkEvent, LinkHandle, LinkPhase, LinkRunner,
-    LinkStatus, OpenRequest, PacketReader, PacketWriter, Priority, TelemetrySample,
-    TelemetryValues, Ticket, TorqueSettings, Transmit, UsbFibreOpener,
 };
 pub use crate::stop::{ClearRefused, Relays, StopControl, StopStatus, StopVerdict};

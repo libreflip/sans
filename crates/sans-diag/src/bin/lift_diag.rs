@@ -13,11 +13,9 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use evidence::{Evidence, ObservedOpener};
 use policy::{Command, Diagnostic, HELP};
-use sans_core::{
-    prepare_machine_profile, spawn_link, LinkEvent, LinkHandle, StopCause, StopVerdict,
-    UsbFibreOpener,
-};
+use sans_core::{link_settings, prepare_machine_profile, StopCause, StopVerdict};
 use sans_monospace::{MonospaceClient, MonospaceEventKind};
+use sans_odrive::{spawn_link, LinkConfig, LinkEvent, LinkHandle, UsbFibreOpener};
 
 const CURRENT_PRINT_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -36,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let prepared = prepare_machine_profile(Some(&args.config))?;
     let profile = prepared.profile();
-    let config = sans_core::LinkConfig::from_profile(profile).map_err(|e| e.join("; "))?;
+    let config = LinkConfig::new(link_settings(profile))?;
     if profile.odrive.lift_axis.is_none() {
         return Err("commissioning needs explicit candidate [odrive.lift_axis] values".into());
     }
@@ -317,7 +315,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn link_port<'a>(
     handle: &'a LinkHandle,
     log: &'a Evidence,
-) -> impl FnMut(sans_core::LinkCommand, sans_core::Priority) -> Option<sans_core::Ticket> + 'a {
+) -> impl FnMut(sans_odrive::LinkCommand, sans_odrive::Priority) -> Option<sans_odrive::Ticket> + 'a
+{
     move |command, priority| {
         let ticket = handle.submit(command, priority).ok();
         log.record(

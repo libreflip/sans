@@ -37,7 +37,7 @@ On first start, Sans writes the parseable [sans.example.toml](sans.example.toml)
 
 The profile is schema version 4. For a version 2 profile, remove `current_limit_a`, `velocity_limit_mm_s`, `acceleration_limit_mm_s2` and `deceleration_limit_mm_s2` from `[odrive.lift_axis]`, replace `motion.touchdown_press_percent` with `motion.touchdown_press_current_a` in amps, flip `direction`, negate and swap the travel bounds, then set `schema_version = 4`. Check that `mm_per_turn` includes gearbox reduction. For an upstream version 3 profile with positive-down bounds, flip `direction`, negate and swap the bounds, and set version 4; keep already negative-down bounds unchanged. For a version 1 profile, remove `boards.ligature_path`, add `[odrive]`, then apply the version 2 changes. Compare against a freshly generated template.
 
-The active production workspace contains `crates/sans-app/`, `crates/sans-core/`, `crates/sans-monospace/` and `crates/sans-diag/`. The old HTTP server, worker, remote CLI, shared-types crate, and processing stubs are not production workspace members.
+The active production workspace contains `crates/sans-app/`, `crates/sans-core/`, `crates/sans-monospace/`, `crates/sans-odrive/` and `crates/sans-diag/`. The old HTTP server, worker, remote CLI, shared-types crate, and processing stubs are not production workspace members.
 
 ## Run on a Raspberry Pi over SSH
 

@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use sans_core::{
     bootstrap, CameraCaptureError, CameraRole, CapturePairMachine, CapturedFrame, ControllerHandle,
-    ControllerIntent, FibreOpener, LinkPhase, MachineBoard, MachineEvent, MachineFactory,
-    MachineScreen, OpenedBoard, PreparedMachineProfile, RoleCamera, ScanReadiness, SetupBlocker,
-    SetupDiagnostic, SetupState, StopCause, StopVerdict,
+    ControllerIntent, MachineBoard, MachineEvent, MachineFactory, MachineScreen, OpenedBoard,
+    PreparedMachineProfile, RoleCamera, ScanReadiness, SetupBlocker, SetupDiagnostic, SetupState,
+    StopCause, StopVerdict,
 };
-use support::fake_fibre::*;
+use sans_odrive::fake_fibre::*;
+use sans_odrive::{FibreOpener, LinkPhase};
 use support::{recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS};
 
 const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");

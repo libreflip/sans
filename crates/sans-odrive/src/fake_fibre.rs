@@ -5,63 +5,100 @@
 //! drops requests whose trailer is wrong as the pinned dispatcher does, and
 //! records every write in order. It carries its own packet decoding so a bug in
 //! the production codec cannot cancel itself out.
-#![allow(dead_code)]
+#![deny(missing_docs)]
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use sans_core::{FibreConnection, FibreOpener, OpenRequest, PacketReader, PacketWriter};
+use crate::{FibreConnection, FibreOpener, OpenRequest, PacketReader, PacketWriter};
 
+/// The reconstructed descriptor the fake serves by default.
 pub const DESCRIPTOR: &[u8] =
-    include_bytes!("../fixtures/odrive/descriptor-RECONSTRUCTED-2026-11-10.json");
-const ENDPOINTS: &str = include_str!("../../test-results/odrive-mini-endpoints-2026-11-10.json");
+    include_bytes!("../fixtures/descriptor-RECONSTRUCTED-2026-11-10.json");
+const ENDPOINTS: &str = include_str!("../fixtures/odrive-mini-endpoints-2026-11-10.json");
 /// The trailer the board reported in the #57 capture.
-pub const CAPTURED_CRC: u16 = 39744;
+const CAPTURED_CRC: u16 = 39744;
 
-// Captured axis-0 endpoint IDs, for assertions only.
+// Captured endpoint IDs, for setting board state and for assertions.
+/// `serial_number`, a captured property ID.
 pub const SERIAL_NUMBER: u16 = 4;
-pub const VBUS_VOLTAGE: u16 = 1;
+/// `vbus_voltage`, a captured property ID.
+const VBUS_VOLTAGE: u16 = 1;
+/// `axis0.error`, a captured property ID.
 pub const AXIS_ERROR: u16 = 71;
+/// `axis0.current_state`, a captured property ID.
 pub const CURRENT_STATE: u16 = 73;
+/// `axis0.requested_state`, a captured property ID.
 pub const REQUESTED_STATE: u16 = 74;
+/// `axis0.is_homed`, a captured property ID.
 pub const IS_HOMED: u16 = 77;
+/// `axis0.motor.error`, a captured property ID.
 pub const MOTOR_ERROR: u16 = 132;
+/// `axis0.motor.is_calibrated`, a captured property ID.
 pub const MOTOR_IS_CALIBRATED: u16 = 134;
+/// `axis0.motor.current_control.Iq_setpoint`, a captured property ID.
 pub const IQ_SETPOINT: u16 = 149;
+/// `axis0.motor.current_control.Iq_measured`, a captured property ID.
 pub const IQ_MEASURED: u16 = 150;
+/// `axis0.motor.config.torque_constant`, a captured property ID.
 pub const TORQUE_CONSTANT: u16 = 177;
+/// `axis0.motor.config.direction`, a captured property ID.
 pub const MOTOR_DIRECTION: u16 = 178;
-pub const MOTOR_TYPE: u16 = 179;
+/// `axis0.motor.config.motor_type`, a captured property ID.
+const MOTOR_TYPE: u16 = 179;
+/// `axis0.motor.config.current_lim`, a captured property ID.
 pub const CURRENT_LIM: u16 = 180;
+/// `axis0.controller.error`, a captured property ID.
 pub const CONTROLLER_ERROR: u16 = 193;
+/// `axis0.controller.input_pos`, a captured property ID.
 pub const INPUT_POS: u16 = 194;
+/// `axis0.controller.input_vel`, a captured property ID.
 pub const INPUT_VEL: u16 = 195;
+/// `axis0.controller.input_torque`, a captured property ID.
 pub const INPUT_TORQUE: u16 = 196;
+/// `axis0.controller.config.enable_current_mode_vel_limit`, a captured property ID.
 pub const CURRENT_MODE_VEL_LIMIT: u16 = 205;
+/// `axis0.controller.config.vel_gain`, a captured property ID.
 pub const VEL_GAIN: u16 = 211;
-pub const LOAD_ENCODER_AXIS: u16 = 223;
+/// `axis0.controller.config.load_encoder_axis`, a captured property ID.
+const LOAD_ENCODER_AXIS: u16 = 223;
+/// `axis0.controller.trajectory_done`, a captured property ID.
 pub const TRAJECTORY_DONE: u16 = 200;
+/// `axis0.controller.config.control_mode`, a captured property ID.
 pub const CONTROL_MODE: u16 = 208;
+/// `axis0.controller.config.input_mode`, a captured property ID.
 pub const INPUT_MODE: u16 = 209;
+/// `axis0.controller.config.vel_limit`, a captured property ID.
 pub const CONTROLLER_VEL_LIMIT: u16 = 213;
+/// `axis0.encoder.error`, a captured property ID.
 pub const ENCODER_ERROR: u16 = 236;
+/// `axis0.encoder.is_ready`, a captured property ID.
 pub const ENCODER_IS_READY: u16 = 237;
+/// `axis0.encoder.pos_estimate`, a captured property ID.
 pub const POS_ESTIMATE: u16 = 243;
+/// `axis0.encoder.vel_estimate`, a captured property ID.
 pub const VEL_ESTIMATE: u16 = 249;
+/// `axis0.trap_traj.config.vel_limit`, a captured property ID.
 pub const TRAP_VEL_LIMIT: u16 = 281;
-pub const TRAP_ACCEL_LIMIT: u16 = 282;
-pub const TRAP_DECEL_LIMIT: u16 = 283;
+/// `axis0.trap_traj.config.decel_limit`, a captured property ID.
+const TRAP_DECEL_LIMIT: u16 = 283;
+/// `axis0.min_endstop.endstop_state`, a captured property ID.
 pub const MIN_ENDSTOP_STATE: u16 = 284;
+/// `axis0.clear_errors`, a captured function ID.
 pub const CLEAR_ERRORS: u16 = 299;
 
 /// One request as the fake board decoded it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Received {
+    /// Sequence number with the reply bit clear.
     pub sequence: u16,
+    /// Endpoint ID with the reply-request bit clear.
     pub endpoint: u16,
+    /// Expected reply length the host asked for.
     pub expected: u16,
+    /// Request payload between header and trailer.
     pub payload: Vec<u8>,
 }
 
@@ -78,6 +115,8 @@ pub enum ReplyFault {
     Pad,
 }
 
+/// A fake board: one raw value per endpoint ID, served over the legacy
+/// Fibre packet format with the captured schema's sizes and functions.
 pub struct FakeFibre {
     descriptor: Vec<u8>,
     trailer: u16,
@@ -92,8 +131,6 @@ pub struct FakeFibre {
     pub dropped_bad_trailer: usize,
     faults: HashMap<u16, VecDeque<ReplyFault>>,
     held: Vec<Vec<u8>>,
-    /// Every reply sent, for replay tests.
-    pub sent_replies: Vec<Vec<u8>>,
     /// Requested-state writes the fake state machine ignores.
     pub ignore_state_requests: Vec<i32>,
     /// Values the fake returns on readback instead of what was written.
@@ -141,7 +178,6 @@ impl FakeFibre {
             dropped_bad_trailer: 0,
             faults: HashMap::new(),
             held: Vec::new(),
-            sent_replies: Vec::new(),
             ignore_state_requests: Vec::new(),
             readback_override: HashMap::new(),
             settle_after_one_read: HashMap::new(),
@@ -171,7 +207,7 @@ impl FakeFibre {
         fake.set_f32(TRAP_VEL_LIMIT, 1.0);
         fake.set_raw(LOAD_ENCODER_AXIS, vec![0]); // load encoder axis
 
-        // 2 mm/s^2 at the test profiles' 8 mm per turn.
+        // 2 mm/s^2 at the tests' 8 mm per turn.
         fake.set_f32(TRAP_DECEL_LIMIT, 0.25);
         fake
     }
@@ -183,21 +219,26 @@ impl FakeFibre {
         self
     }
 
-    pub fn set_raw(&mut self, endpoint: u16, bytes: Vec<u8>) {
+    fn set_raw(&mut self, endpoint: u16, bytes: Vec<u8>) {
         self.values.insert(endpoint, bytes);
     }
+    /// Set an `int32` endpoint's value.
     pub fn set_i32(&mut self, endpoint: u16, value: i32) {
         self.set_raw(endpoint, value.to_le_bytes().to_vec());
     }
+    /// Set a `uint64` endpoint's value.
     pub fn set_u64(&mut self, endpoint: u16, value: u64) {
         self.set_raw(endpoint, value.to_le_bytes().to_vec());
     }
+    /// Set a `float` endpoint's value.
     pub fn set_f32(&mut self, endpoint: u16, value: f32) {
         self.set_raw(endpoint, value.to_le_bytes().to_vec());
     }
+    /// Set a `bool` endpoint's value.
     pub fn set_bool(&mut self, endpoint: u16, value: bool) {
         self.set_raw(endpoint, vec![u8::from(value)]);
     }
+    /// A `float` endpoint's current value; panics unless it holds four bytes.
     pub fn f32_value(&self, endpoint: u16) -> f32 {
         f32::from_le_bytes(self.raw(endpoint).try_into().unwrap())
     }
@@ -317,7 +358,6 @@ impl FakeFibre {
             Some(ReplyFault::Pad) => reply.push(0),
             None => {}
         }
-        self.sent_replies.push(reply.clone());
         Some(reply)
     }
 
@@ -361,7 +401,7 @@ fn payload_was_empty(packet: &[u8]) -> bool {
 
 /// CRC16, polynomial 0x3d65, initial value 1, MSB first; written out here so the
 /// fake does not share the production implementation.
-pub fn independent_crc(bytes: &[u8]) -> u16 {
+fn independent_crc(bytes: &[u8]) -> u16 {
     let mut crc: u32 = 1;
     for &byte in bytes {
         crc ^= u32::from(byte) << 8;
@@ -390,17 +430,20 @@ pub fn decode_request(packet: &[u8]) -> Received {
 /// A shared fake board behind the public transport seam.
 #[derive(Clone)]
 pub struct FakeOpener {
+    /// The board every connection from this opener talks to.
     pub board: Arc<Mutex<FakeFibre>>,
     /// USB serial strings of matching devices; empty means no device.
-    pub usb_serials: Arc<Mutex<Vec<String>>>,
+    usb_serials: Arc<Mutex<Vec<String>>>,
     /// Set to cut the current connection.
     pub cut: Arc<Mutex<bool>>,
     /// When `true`, each open returns a connection whose cable is already cut.
     pub cut_on_open: Arc<AtomicBool>,
+    /// Successful opens so far.
     pub opens: Arc<Mutex<usize>>,
     /// While `true`, the writer holds the packet it was given and does not
-    /// deliver it; `writes_held` counts packets held so far.
-    pub write_gate: Arc<(Mutex<bool>, Condvar)>,
+    /// deliver it. Set with [`FakeOpener::block_writes`].
+    write_gate: Arc<(Mutex<bool>, Condvar)>,
+    /// Packets the write gate has held so far.
     pub writes_held: Arc<AtomicUsize>,
     /// Live halves of the claimed device; like a USB interface claim, a
     /// second open fails until both halves of the previous one are dropped.
@@ -420,15 +463,18 @@ pub struct FakeOpener {
 }
 
 impl FakeOpener {
+    /// Hold every packet the writer is given until [`FakeOpener::release_writes`].
     pub fn block_writes(&self) {
         *self.write_gate.0.lock().unwrap() = true;
     }
 
+    /// Deliver held packets and stop holding new ones.
     pub fn release_writes(&self) {
         *self.write_gate.0.lock().unwrap() = false;
         self.write_gate.1.notify_all();
     }
 
+    /// Let an open waiting on [`FakeOpener::hold_open`] return.
     pub fn release_open(&self) {
         *self.hold_open.0.lock().unwrap() = false;
         self.hold_open.1.notify_all();
@@ -461,6 +507,7 @@ impl Drop for Claim {
 }
 
 impl FakeOpener {
+    /// An opener with one matching device, `316536713335`, serving `board`.
     pub fn new(board: FakeFibre) -> Self {
         Self {
             board: Arc::new(Mutex::new(board)),
@@ -478,6 +525,7 @@ impl FakeOpener {
         }
     }
 
+    /// An opener that finds no matching device.
     pub fn absent() -> Self {
         let opener = Self::new(FakeFibre::compatible());
         opener.usb_serials.lock().unwrap().clear();

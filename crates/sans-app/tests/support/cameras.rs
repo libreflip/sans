@@ -7,12 +7,13 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use sans_core::{
-    CameraCaptureError, CameraRole, CapturePairMachine, CapturedFrame, FibreConnection,
-    FibreOpener, MachineBoard, MachineEvent, MachineFactory, OpenRequest, OpenedBoard,
-    PreparedMachineProfile, Relay, RoleCamera, SetupBlocker, SetupDiagnostic,
+    CameraCaptureError, CameraRole, CapturePairMachine, CapturedFrame, MachineBoard, MachineEvent,
+    MachineFactory, OpenedBoard, PreparedMachineProfile, Relay, RoleCamera, SetupBlocker,
+    SetupDiagnostic,
 };
+use sans_odrive::{FibreConnection, FibreOpener, OpenRequest};
 
-use super::core_support::fake_fibre::{FakeFibre, FakeOpener, IS_HOMED, TRAJECTORY_DONE};
+use sans_odrive::fake_fibre::{FakeFibre, FakeOpener, IS_HOMED, TRAJECTORY_DONE};
 
 /// What one camera does on one capture call. The last step repeats.
 #[derive(Clone, Debug)]

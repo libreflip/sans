@@ -123,12 +123,11 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::config::{LiftAxisProfile, LiftDirection, MotionProfile};
-use crate::odrive::{
+use sans_odrive::{
     AxisState, CommandResult, LinkCommand, LinkEvent, LinkPhase, LinkStatus, Priority,
-    TelemetrySample, TelemetryValues, Ticket, AXIS_ERROR_MIN_ENDSTOP_PRESSED,
-    CONTROL_MODE_POSITION_CONTROL, CONTROL_MODE_TORQUE_CONTROL, INPUT_MODE_PASSTHROUGH,
-    INPUT_MODE_TRAP_TRAJ,
+    TelemetrySample, TelemetryValues, Ticket, TorqueSettings,
 };
+
 use crate::MachineProfile;
 
 /// A process-lifetime operation identity; never reused.
@@ -387,7 +386,7 @@ pub struct LiftOperations {
     /// changed; the next Arm, Home or move, or a restore, writes them back.
     pressed: bool,
     restore: Restore,
-    board_torque: crate::TorqueSettings,
+    board_torque: TorqueSettings,
     axis_index: u8,
     live_hold_limit_mm: Option<f32>,
     /// The ODrive's own trajectory deceleration in mm/s², read at connection.
@@ -500,7 +499,7 @@ impl LiftOperations {
             board_current_a: None,
             pressed: false,
             restore: Restore::Ready,
-            board_torque: crate::TorqueSettings::default(),
+            board_torque: TorqueSettings::default(),
             axis_index: profile.odrive.axis,
             live_hold_limit_mm: None,
             board_deceleration_mm_s2: None,
@@ -1285,8 +1284,7 @@ impl LiftOperations {
             if self.live_hold_mm.is_some()
                 && self.latch.is_none()
                 && (values.axis_state != AxisState::ClosedLoopControl
-                    || values.control_mode != CONTROL_MODE_TORQUE_CONTROL
-                    || values.input_mode != INPUT_MODE_PASSTHROUGH)
+                    || !values.in_torque_control())
             {
                 self.stop(
                     StopCause::Uncertain("torque hold lost closed-loop torque control".into()),
@@ -1410,17 +1408,11 @@ fn phase_name(phase: &Phase) -> &'static str {
     }
 }
 
-/// The ODrive's error words, or `None` when they are clear. Upstream re-sets
-/// the axis minimum-endstop bit whenever the endstop is pressed outside
-/// homing, so that bit alone on a pressed endstop counts as clear.
+/// The ODrive's error words, or `None` when they are clear. A pressed
+/// minimum endstop alone counts as clear.
 fn odrive_errors(values: &TelemetryValues) -> Option<String> {
-    let only_endstop =
-        values.axis_error == AXIS_ERROR_MIN_ENDSTOP_PRESSED && values.min_endstop_pressed;
-    let clear = (values.axis_error == 0 || only_endstop)
-        && values.motor_error == 0
-        && values.encoder_error == 0
-        && values.controller_error == 0;
-    (!clear).then(|| format!("ODrive errors {}", values.describe_errors()))
+    (!values.errors_clear_allowing_min_endstop())
+        .then(|| format!("ODrive errors {}", values.describe_errors()))
 }
 
 /// Judge one fresh sample taken after the active command's confirmation.
@@ -1434,17 +1426,12 @@ fn sample_step(
     stationary: bool,
 ) -> Step {
     let tolerance = axis.position_tolerance_mm;
-    let errors_zero = values.axis_error == 0
-        && values.motor_error == 0
-        && values.encoder_error == 0
-        && values.controller_error == 0;
+    let errors_zero = values.errors_clear();
     let torque = matches!(active.phase, Phase::Descend { .. } | Phase::Hold { .. });
     let modes_ok = if torque {
-        values.control_mode == CONTROL_MODE_TORQUE_CONTROL
-            && values.input_mode == INPUT_MODE_PASSTHROUGH
+        values.in_torque_control()
     } else {
-        values.control_mode == CONTROL_MODE_POSITION_CONTROL
-            && values.input_mode == INPUT_MODE_TRAP_TRAJ
+        values.in_position_control()
     };
     let closed_loop_ok =
         values.axis_state == AxisState::ClosedLoopControl && errors_zero && modes_ok;

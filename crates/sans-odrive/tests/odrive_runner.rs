@@ -1,63 +1,44 @@
 //! Link runner behaviour through the packet-transport seam: real threads,
 //! fake Fibre device. No hardware is touched.
 
-mod support;
-
-use std::fs;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use sans_core::{
-    prepare_machine_profile, spawn_link, CommandResult, LinkCommand, LinkConfig, LinkEvent,
-    LinkHandle, LinkPhase, LinkRunner, Priority, Ticket,
+use sans_odrive::fake_fibre::*;
+use sans_odrive::{
+    spawn_link, AxisDirection, AxisGeometry, CommandResult, LinkCommand, LinkConfig, LinkEvent,
+    LinkHandle, LinkPhase, LinkRunner, LinkSettings, Priority, Ticket,
 };
-use support::fake_fibre::*;
-use support::GATE_WAIT;
 
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
-const LIFT_AXIS: &str = r#"
-[odrive.lift_axis]
-direction = "normal"
-mm_per_turn = 8.0
-travel_minimum_mm = -300.0
-travel_maximum_mm = 0.0
-position_tolerance_mm = 0.5
-stationary_velocity_mm_s = 0.2
-move_timeout_ms = 2000
-home_timeout_ms = 3000
-cancel_timeout_ms = 1000
-touchdown_grace_ms = 100
-touchdown_dwell_ms = 100
-touchdown_no_progress_mm = 1.0
-touchdown_saturation_percent = 90.0
-touchdown_hold_depth_mm = 2.0
-"#;
+/// Bound for waits that include a whole connection gate: about 1273 descriptor
+/// round trips through real threads, which is slow under the emulated cross
+/// test job. Natively it completes in well under a second.
+const GATE_WAIT: Duration = Duration::from_secs(10);
 
-/// Widest timing the profile bounds allow, so emulated CI is not timing-bound.
+/// The widest timing the Machine profile allows, so emulated CI is not timing-bound.
 fn config() -> LinkConfig {
     config_with_open_ms(60_000)
 }
 
 fn config_with_open_ms(device_open_ms: u64) -> LinkConfig {
-    let device_open = format!("device_open_ms = {device_open_ms}");
-    let profile = [
-        ("poll_interval_ms = 20", "poll_interval_ms = 100"),
-        ("telemetry_max_age_ms = 100", "telemetry_max_age_ms = 250"),
-        ("request_deadline_ms = 100", "request_deadline_ms = 250"),
-        ("urgent_deadline_ms = 50", "urgent_deadline_ms = 100"),
-        ("device_open_ms = 5000", device_open.as_str()),
-    ]
-    .iter()
-    .fold(format!("{VALID_PROFILE}{LIFT_AXIS}"), |text, (from, to)| {
-        let replaced = text.replacen(from, to, 1);
-        assert_ne!(replaced, text, "fixture no longer contains {from:?}");
-        replaced
-    });
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("sans.toml");
-    fs::write(&path, profile).unwrap();
-    LinkConfig::from_profile(prepare_machine_profile(Some(&path)).unwrap().profile()).unwrap()
+    LinkConfig::new(LinkSettings {
+        usb_serial: "316536713335".into(),
+        axis: 0,
+        poll_interval: Duration::from_millis(100),
+        telemetry_max_age: Duration::from_millis(250),
+        request_deadline: Duration::from_millis(250),
+        urgent_deadline: Duration::from_millis(100),
+        gate_deadline: Duration::from_millis(device_open_ms),
+        geometry: Some(AxisGeometry {
+            direction: AxisDirection::Normal,
+            mm_per_turn: 8.0,
+            travel_minimum_mm: -300.0,
+            travel_maximum_mm: 0.0,
+            stationary_velocity_mm_s: 0.2,
+        }),
+    })
+    .unwrap()
 }
 
 struct Link {
@@ -396,7 +377,7 @@ fn stopped_runner_rejects_commands_and_leaves_no_fresh_sample() {
     }
     assert_eq!(
         link.handle.submit(LinkCommand::Disarm, Priority::Urgent),
-        Err(sans_core::LinkClosed)
+        Err(sans_odrive::LinkClosed)
     );
     assert!(link.handle.fresh_sample(Instant::now()).is_none());
 }
