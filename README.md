@@ -31,13 +31,13 @@ Sans opens maximized with its window decorations, so the desktop decides the usa
 
 Use `cargo run -p sans -- --config /path/to/sans.toml` for an explicit development or deployment profile. The normal path is `$XDG_CONFIG_HOME/sans/sans.toml`, falling back to `~/.config/sans/sans.toml`.
 
-Sans logs to stderr. Errors and warnings, such as a failed Capture pair, a refused Monospace command or an unconfirmed Stop, are always logged. Pass `-v` after Cargo's `--` (`cargo run -p sans -- -v`) for operator operations, Stop changes and lift-axis link changes, `-vv` for every Monospace command and reply and every ODrive command and queued write, and `-vvv` for ODrive reads as well. `RUST_LOG` adds directives on top of that filter, for example `RUST_LOG=sans_core::hardware=debug`; a directive replaces only the one for the module it names, so other modules keep their warnings.
+Sans logs to stderr. Errors and warnings, such as a failed Capture pair, a refused Monospace command or an unconfirmed Stop, are always logged. Pass `-v` after Cargo's `--` (`cargo run -p sans -- -v`) for operator operations, Stop changes and lift-axis link changes, `-vv` for every Monospace command and reply and every ODrive command and queued write, and `-vvv` for ODrive reads as well. `RUST_LOG` adds directives on top of that filter, for example `RUST_LOG=sans_monospace=debug`; a directive replaces only the one for the module it names, so other modules keep their warnings.
 
 On first start, Sans writes the parseable [sans.example.toml](sans.example.toml) template to the selected path and opens a fatal screen naming that path. Close Sans, fill every `<...>` placeholder, commission both zero page-width bounds, then restart. A relative `data_root` is resolved against the profile location and must be writable.
 
 The profile is schema version 4. For a version 2 profile, remove `current_limit_a`, `velocity_limit_mm_s`, `acceleration_limit_mm_s2` and `deceleration_limit_mm_s2` from `[odrive.lift_axis]`, replace `motion.touchdown_press_percent` with `motion.touchdown_press_current_a` in amps, flip `direction`, negate and swap the travel bounds, then set `schema_version = 4`. Check that `mm_per_turn` includes gearbox reduction. For an upstream version 3 profile with positive-down bounds, flip `direction`, negate and swap the bounds, and set version 4; keep already negative-down bounds unchanged. For a version 1 profile, remove `boards.ligature_path`, add `[odrive]`, then apply the version 2 changes. Compare against a freshly generated template.
 
-The active production workspace contains `crates/sans-app/` and `crates/sans-core/`. The old HTTP server, worker, remote CLI, shared-types crate, and processing stubs are not production workspace members.
+The active production workspace contains `crates/sans-app/`, `crates/sans-core/`, `crates/sans-monospace/` and `crates/sans-diag/`. The old HTTP server, worker, remote CLI, shared-types crate, and processing stubs are not production workspace members.
 
 ## Run on a Raspberry Pi over SSH
 
@@ -52,7 +52,7 @@ scripts/pi-run --bin lift_diag pi@sans-pi.local -- \
   --config /home/pi/sans.toml --log /home/pi/lift-01.csv
 ```
 
-`--bin` selects `sans` by default, or `hw_diag` or `lift_diag`. The build uses `cross build --package <package> --bin <name> --release --locked --target aarch64-unknown-linux-gnu` and honors `CARGO_TARGET_DIR`. Sans is in package `sans`; both diagnostics are in `sans-core`. Pass `--binary <local-path>` to upload a prebuilt aarch64 binary instead, keeping `--bin` to select its remote name and desktop requirements. Arguments after `--` reach the selected program unchanged. Each `--env NAME=VALUE` is set on the Pi before Sans chooses its display.
+`--bin` selects `sans` by default, or `hw_diag` or `lift_diag`. The build uses `cross build --package <package> --bin <name> --release --locked --target aarch64-unknown-linux-gnu` and honors `CARGO_TARGET_DIR`. Sans is in package `sans`; both diagnostics are in `sans-diag`. Pass `--binary <local-path>` to upload a prebuilt aarch64 binary instead, keeping `--bin` to select its remote name and desktop requirements. Arguments after `--` reach the selected program unchanged. Each `--env NAME=VALUE` is set on the Pi before Sans chooses its display.
 
 The binary is streamed over SSH to `~/.local/bin/<name>-dev`, so each tool has its own development executable. The upload goes to a temporary file beside it; the byte count is checked, and the file is renamed into place only if it matches, so a broken upload leaves the previous executable as it was. The program runs through `ssh -tt`, and its exit status is returned. Both connections pass `-x`, so a `ForwardX11 yes` SSH setting cannot send the UI to your own display. Build, upload, and display failures stop the command with a nonzero status.
 
@@ -98,7 +98,7 @@ Sans is the client of `serif`, the VM-hosted backend and web portal implemented 
 
 ## Direct diagnostics
 
-`cargo run -p sans-core --bin lift_diag -- --config <profile> --log <new.csv>`
+`cargo run -p sans-diag --bin lift_diag -- --config <profile> --log <new.csv>`
 opens a supervised commissioning CLI for Home, Arm, Disarm, bounded moves,
 Touchdown/press hold, lift-away, cancel and cross-board Stop. It uses the
 production lift and Stop policies, records CSV evidence and starts without
@@ -107,4 +107,4 @@ prerequisites and commands. The [run 16 summary](crates/sans-core/test-results/l
 records successful Touchdown, hold, lift-away and physical-button Stop for #60;
 the assembled-book workflow remains #31.
 
-`sans-core` retains `hw_diag` and the Linux V4L2 `camcal` binary. Run them only during supervised hardware work while the `sans` application is stopped; they open devices directly, and `hw_diag` can energize relays.
+`sans-diag` also holds `hw_diag` and the Linux V4L2 `camcal` binary; [its README](crates/sans-diag/README.md) documents `hw_diag`. Run them only during supervised hardware work while the `sans` application is stopped; they open devices directly, and `hw_diag` can energize relays.

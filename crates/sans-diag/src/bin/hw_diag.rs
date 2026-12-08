@@ -9,7 +9,7 @@
 use chrono::Local;
 use clap::Parser;
 use csv::Writer;
-use sans_core::{MonospaceClient, MonospaceEventKind};
+use sans_monospace::{MonospaceClient, MonospaceEventKind};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

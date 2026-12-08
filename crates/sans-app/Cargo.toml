@@ -16,6 +16,7 @@ eframe = { version = "0.36.1", default-features = false, features = [
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 log = "0.4"
 sans-core = { path = "../sans-core" }
+sans-monospace = { path = "../sans-monospace" }
 
 [dev-dependencies]
 egui_kittest = { version = "0.36.1", features = ["eframe", "wgpu"] }

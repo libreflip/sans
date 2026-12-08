@@ -1,0 +1,10 @@
+[package]
+name = "sans-monospace"
+description = "Client for the Monospace relay and pressure-sensor board"
+edition = "2021"
+version = "0.1.0"
+
+[dependencies]
+log = "0.4"
+serialport = { version = "4", default-features = false }
+thiserror = "2"

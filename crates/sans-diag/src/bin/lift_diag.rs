@@ -14,9 +14,10 @@ use clap::Parser;
 use evidence::{Evidence, ObservedOpener};
 use policy::{Command, Diagnostic, HELP};
 use sans_core::{
-    prepare_machine_profile, spawn_link, LinkEvent, LinkHandle, MonospaceClient,
-    MonospaceEventKind, StopCause, StopVerdict, UsbFibreOpener,
+    prepare_machine_profile, spawn_link, LinkEvent, LinkHandle, StopCause, StopVerdict,
+    UsbFibreOpener,
 };
+use sans_monospace::{MonospaceClient, MonospaceEventKind};
 
 const CURRENT_PRINT_INTERVAL: Duration = Duration::from_millis(200);
 

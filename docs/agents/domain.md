@@ -19,7 +19,9 @@ If these files don't exist, proceed silently. Don't flag their absence or sugges
 │   └── 0002-another-decision.md
 ├── crates/
 │   ├── sans-app/
-│   └── sans-core/
+│   ├── sans-core/
+│   ├── sans-diag/
+│   └── sans-monospace/
 ├── sans-core/
 ├── sans-ctrl/
 ├── sans-server/
