@@ -12,7 +12,7 @@ Makerbase publishes Mini `0_5_1_20250326` BIN/HEX files and `ODriveMINI-fw-v0.5.
 
 The operator confirmed on 2026-11-10 that the installed board is an **MKS ODrive Mini running the firmware it shipped with**. This identifies the product and firmware provenance, but not an exact build revision. No flashing is proposed.
 
-A local commissioning backup outside this repository contains `config.enable_ascii_protocol_on_usb = true`, Hall mode `1`, CPR `24` and four pole pairs. The read-only board check below read the same four values from the board, and they are checked in as `config.enable_ascii_protocol_on_usb`, `axis0.encoder.config.mode`, `axis0.encoder.config.cpr` and `axis0.motor.config.pole_pairs` in the [identity capture](../../sans-core/test-results/odrive-mini-identity-2026-11-10.json). They are the board's saved configuration, not recommended tuning values. ASCII enablement does not disable the separate native vendor interface.
+A local commissioning backup outside this repository contains `config.enable_ascii_protocol_on_usb = true`, Hall mode `1`, CPR `24` and four pole pairs. The read-only board check below read the same four values from the board, and they are checked in as `config.enable_ascii_protocol_on_usb`, `axis0.encoder.config.mode`, `axis0.encoder.config.cpr` and `axis0.motor.config.pole_pairs` in the [identity capture](../../crates/sans-core/test-results/odrive-mini-identity-2026-11-10.json). They are the board's saved configuration, not recommended tuning values. ASCII enablement does not disable the separate native vendor interface.
 
 Makerbase's own Mini modification instructions explicitly say the board cannot directly use unmodified ODrive v3.6 code. They specify the v3.6-56V build target, setting up only axis 0, and encoder-source changes. Treat the installed firmware as the stock **vendor build**, not bit-identical upstream firmware. The published dated 0.5.1 artifacts are a compatibility baseline, not proof of the installed image. [Manufacturer modification instructions][mks-modifications]
 
@@ -34,7 +34,7 @@ USB classes and protocols are separate choices. Upstream exposes CDC interfaces 
 
 ## Rust integration cost and support
 
-ASCII has the smallest initial cost. Sans already depends on `serialport` 4 in `sans-core/Cargo.toml`; the library provides blocking serial I/O and USB port enumeration. Add bounded line framing, parsing, deadlines and a single connection owner. The community `odrive-rs` 1.1.0 advertises ASCII commands/property editing, but this is not evidence of Mini compatibility. [serialport maintainers][serialport], [odrive-rs author README][rust-ascii]
+ASCII has the smallest initial cost. Sans already depends on `serialport` 4 in `crates/sans-core/Cargo.toml`; the library provides blocking serial I/O and USB port enumeration. Add bounded line framing, parsing, deadlines and a single connection owner. The community `odrive-rs` 1.1.0 advertises ASCII commands/property editing, but this is not evidence of Mini compatibility. [serialport maintainers][serialport], [odrive-rs author README][rust-ascii]
 
 Native requires USB discovery/interface claiming and permissions, packet framing, little-endian codecs, endpoint-0 download/JSON parsing, descriptor CRC16, sequence allocation, response dispatch, deadlines and reconnect handling. Its packet trailer is a protocol version for endpoint 0 and a descriptor CRC for other endpoints; it is not the stream-format packet CRC. Keep function argument/trigger/result operations together according to the discovered definition and legacy host behavior. [Native specification][protocol], [legacy host channel][channel], [host objects][objects]
 
@@ -78,4 +78,4 @@ The discovered schema has 535 flattened endpoints and descriptor CRC 39744. Cano
 
 The axis reported current state `1`, error `4096` / `0x1000`, encoder ready, velocity and measured current zero, trajectory done, `is_homed=false` and minimum-endstop state true. These are instantaneous observations. No error was cleared, and no motion, calibration, firmware change or configuration write occurred. Exposing an operation does not validate its physical behavior. Native compatibility is now demonstrated for discovery and the selected reads; this does not resolve Touchdown performance or Stop semantics.
 
-Evidence: [identity/status results](../../sans-core/test-results/odrive-mini-identity-2026-11-10.json) and [discovered flattened endpoint schema](../../sans-core/test-results/odrive-mini-endpoints-2026-11-10.json).
+Evidence: [identity/status results](../../crates/sans-core/test-results/odrive-mini-identity-2026-11-10.json) and [discovered flattened endpoint schema](../../crates/sans-core/test-results/odrive-mini-endpoints-2026-11-10.json).

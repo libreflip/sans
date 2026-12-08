@@ -32,7 +32,7 @@ speed uses the lower controller/trajectory limit. The firmware may reduce actual
 current to enforce that speed, including while stationary.
 
 Board-specific changes reported by the operator are recorded with the
-[run 16 observations](../sans-core/test-results/lift-16.md).
+[run 16 observations](../crates/sans-core/test-results/lift-16.md).
 
 Contact hold keeps the torque and monitors downward drift against
 `touchdown_hold_depth_mm`. Cancelling an active Touchdown or lifting away
@@ -45,10 +45,10 @@ Its descent boundary is `travel_minimum_mm` directly. Hold depth limits drift
 after contact and never extends beyond that boundary.
 
 ```sh
-mkdir -p sans-core/test-results/commissioning
+mkdir -p crates/sans-core/test-results/commissioning
 cargo run -p sans-core --bin lift_diag --locked -- \
   --config /path/to/sans.toml \
-  --log sans-core/test-results/commissioning/run-01.csv
+  --log crates/sans-core/test-results/commissioning/run-01.csv
 ```
 
 To build, upload and run it on the Pi over SSH:
@@ -98,7 +98,7 @@ entry, stop distance and overspeed behavior on the machine.
 
 Keep a short note of what worked or failed, including the profile and measured
 Stop timings. CSVs can be analysed locally and discarded instead of committed.
-The supervised [run 16 summary](../sans-core/test-results/lift-16.md) records
+The supervised [run 16 summary](../crates/sans-core/test-results/lift-16.md) records
 successful Touchdown, hold, lift-away and physical-button Stop for #60.
 The assembled-book workflow remains #31.
 
