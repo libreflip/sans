@@ -605,6 +605,19 @@ fn abort_book_parks_disarms_and_shows_book_aborted() {
         .map(|payload| f32::from_le_bytes(payload.clone().try_into().unwrap()));
     assert_eq!(parked, Some(0.0), "parked at the top of travel");
     drop(board);
+    // Once disarmed, the board gets back the current limit and velocity
+    // limiter the Touchdown press changed.
+    let restored = || {
+        let board = started.opener.board.lock().unwrap();
+        let current = board.writes_to(CURRENT_LIM).last().cloned();
+        let limiter = board.writes_to(CURRENT_MODE_VEL_LIMIT).last().cloned();
+        current == Some(4.8f32.to_le_bytes().to_vec()) && limiter == Some(vec![0])
+    };
+    let deadline = Instant::now() + GATE_WAIT;
+    while !restored() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(restored());
     assert!(!directory.join("0000.jpg").exists());
 
     // The green button starts the next book.

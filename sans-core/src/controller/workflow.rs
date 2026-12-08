@@ -217,6 +217,12 @@ mod tests {
             (Workflow::Idle, Some(ControllerIntent::NewBook)),
             (Workflow::PageWidth { rejected_mm: None }, None),
             (
+                Workflow::BookAborted {
+                    directory: PathBuf::new(),
+                },
+                Some(ControllerIntent::NewBook),
+            ),
+            (
                 Workflow::Ready {
                     page_width_mm: 200,
                     notice: None,
@@ -248,6 +254,10 @@ mod tests {
                 .led(false),
             Led::Amber
         );
+        let aborted = Workflow::BookAborted {
+            directory: PathBuf::new(),
+        };
+        assert_eq!(aborted.led(false), Led::Blue);
         assert_eq!(ready.led(true), Led::Red);
     }
 
