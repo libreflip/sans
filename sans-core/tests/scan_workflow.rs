@@ -1,6 +1,6 @@
-//! From startup through Home consent, Idle, page width and Ready to a Scan
-//! session's first Capture pair, through the controller's intent and
-//! snapshot seam.
+//! From startup through Prepare consent, Machine preparation, Idle, page
+//! width and Ready to a Scan session's first Capture pair, through the
+//! controller's intent and snapshot seam.
 //!
 //! Fake-backed host behaviour only: a fake Fibre board, a recording
 //! Monospace, scripted cameras and a temporary storage root.
@@ -31,14 +31,21 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// The pressure every reading starts from, in millibar.
 const AMBIENT_MBAR: f32 = 1_000.0;
 
+/// The Pressure drop with the vacuum on and nothing sealed: what Vacuum
+/// calibration measures. With σ at its 0.01 mbar floor, the Pickup
+/// threshold is 1.05 mbar and the Vacuum-working threshold 0.5 mbar.
+const UNSEALED_DROP: f32 = 1.0;
+
 struct Board {
     log: Log,
     events: mpsc::Receiver<MachineEvent>,
-    /// The Pressure drop streamed while the vacuum is on.
+    /// The Pressure drop streamed while the vacuum is on during a Scan
+    /// session, with the light on; otherwise the vacuum gives [`UNSEALED_DROP`].
     vacuum_drop: Arc<Mutex<f32>>,
     /// How long each relay or `PRESS?` reply takes, like a real serial round trip.
     reply_delay: Arc<Mutex<Duration>>,
     vacuum: bool,
+    light: bool,
     streaming: bool,
     last_reading: Option<Instant>,
 }
@@ -54,10 +61,10 @@ impl Board {
     }
 
     fn pressure(&self) -> f32 {
-        let drop = if self.vacuum {
-            *self.vacuum_drop.lock().unwrap()
-        } else {
-            0.0
+        let drop = match (self.vacuum, self.light) {
+            (false, _) => 0.0,
+            (true, false) => UNSEALED_DROP,
+            (true, true) => *self.vacuum_drop.lock().unwrap(),
         };
         AMBIENT_MBAR - drop
     }
@@ -110,6 +117,7 @@ impl MachineBoard for Board {
     }
 
     fn set_light(&mut self, on: bool) -> Result<(), String> {
+        self.light = on;
         let command = if on { "LIGHT ON" } else { "LIGHT OFF" };
         self.log.lock().unwrap().push(command.into());
         Ok(())
@@ -270,7 +278,7 @@ impl Started {
     }
 }
 
-/// Start with a commissioned profile and wait until Home may be given.
+/// Start with a commissioned profile and wait until Prepare may be given.
 fn start(board: FakeFibre, captures: Vec<Result<CapturePair, CapturePairError>>) -> Started {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("sans.toml");
@@ -296,6 +304,7 @@ fn start(board: FakeFibre, captures: Vec<Result<CapturePair, CapturePairError>>)
                 vacuum_drop: Arc::clone(&vacuum_drop),
                 reply_delay: Arc::clone(&reply_delay),
                 vacuum: false,
+                light: false,
                 streaming: false,
                 last_reading: None,
             }),
@@ -326,8 +335,9 @@ fn start(board: FakeFibre, captures: Vec<Result<CapturePair, CapturePairError>>)
     started
 }
 
-fn home(started: &Started) {
-    started.send(ControllerIntent::Home);
+/// Prepare the machine: Home, then the five-second Vacuum calibration.
+fn prepare(started: &Started) {
+    started.send(ControllerIntent::Prepare);
     started.until(|snapshot| snapshot.screen == MachineScreen::Idle);
 }
 
@@ -346,7 +356,7 @@ fn scanning(snapshot: &ControllerSnapshot) -> Option<&sans_core::ScanView> {
 }
 
 #[test]
-fn boot_waits_in_setup_for_home_consent_and_never_homes_by_itself() {
+fn boot_waits_in_setup_for_prepare_consent_and_never_homes_by_itself() {
     let started = start(homing_board(), vec![]);
 
     let snapshot = started.until(|snapshot| snapshot.lift_axis.phase == LinkPhase::Verified);
@@ -360,17 +370,36 @@ fn boot_waits_in_setup_for_home_consent_and_never_homes_by_itself() {
 }
 
 #[test]
-fn consented_home_enters_idle_and_new_book_does_not_home_again() {
+fn consented_prepare_homes_then_calibrates_and_new_book_does_not_prepare_again() {
     let started = start(homing_board(), vec![]);
 
-    started.send(ControllerIntent::Home);
+    started.send(ControllerIntent::Prepare);
     started.until(|snapshot| snapshot.screen == MachineScreen::Homing);
-    home(&started);
+    started.until(|snapshot| snapshot.screen == MachineScreen::CalibratingVacuum);
+    let idle = started.until(|snapshot| snapshot.screen == MachineScreen::Idle);
     ready(&started, 200);
     started.send(ControllerIntent::NewBook);
     started.until(|snapshot| matches!(snapshot.screen, MachineScreen::PageWidth(_)));
 
     assert_eq!(started.requested_states(), vec![1, 11], "one Home, no Arm");
+    assert_eq!(
+        commands(&started),
+        [
+            "ALL OFF",
+            "PRESS START",
+            "VACUUM ON",
+            "VACUUM OFF",
+            "PRESS STOP"
+        ],
+        "calibrated at the Home position, once"
+    );
+    let calibration = idle.calibration.unwrap();
+    assert_eq!(calibration.vacuum_off_mbar, AMBIENT_MBAR);
+    assert!((calibration.unsealed_drop_mbar - UNSEALED_DROP).abs() < 1e-3);
+    assert_eq!(
+        calibration.sigma_mbar, 0.01,
+        "the floor: the fake is noiseless"
+    );
 }
 
 #[test]
@@ -380,7 +409,7 @@ fn clean_home_failure_returns_to_setup_blocked_without_stop_and_home_can_be_retr
         board.readback_override.insert(endpoint, vec![0]);
         let started = start(board, vec![]);
 
-        started.send(ControllerIntent::Home);
+        started.send(ControllerIntent::Prepare);
         let failed = started.until(|snapshot| {
             matches!(&snapshot.screen, MachineScreen::Setup(SetupState::Blocked { reasons })
             if reasons.iter().any(|reason| reason.summary.starts_with("Home failed")))
@@ -395,7 +424,7 @@ fn clean_home_failure_returns_to_setup_blocked_without_stop_and_home_can_be_retr
             .unwrap()
             .readback_override
             .remove(&endpoint);
-        home(&started);
+        prepare(&started);
         assert_eq!(started.requested_states(), vec![1, 11, 11]);
     }
 }
@@ -407,7 +436,7 @@ fn ambiguous_home_evidence_enters_stop() {
     board.ignore_state_requests.push(11);
     let started = start(board, vec![]);
 
-    started.send(ControllerIntent::Home);
+    started.send(ControllerIntent::Prepare);
     let stopped = started.until(|snapshot| snapshot.stop.is_some());
 
     assert!(matches!(
@@ -421,7 +450,7 @@ fn ambiguous_home_evidence_enters_stop() {
 #[test]
 fn page_width_outside_the_profile_bounds_is_rejected_and_ready_is_separate() {
     let started = start(homing_board(), vec![]);
-    home(&started);
+    prepare(&started);
     started.send(ControllerIntent::NewBook);
     let entry = started.until(|snapshot| matches!(snapshot.screen, MachineScreen::PageWidth(_)));
     let MachineScreen::PageWidth(entry) = entry.screen else {
@@ -458,7 +487,7 @@ fn page_width_outside_the_profile_bounds_is_rejected_and_ready_is_separate() {
 #[test]
 fn start_creates_a_utc_scan_session_and_captures_its_canonical_pair_during_the_hold() {
     let started = start(book_board(), vec![pair(7)]);
-    home(&started);
+    prepare(&started);
     ready(&started, 210);
 
     // A second Start finds the workflow already Scanning.
@@ -489,7 +518,7 @@ fn start_creates_a_utc_scan_session_and_captures_its_canonical_pair_during_the_h
         "saved only after the turn"
     );
     // Lit, then the baseline and Touchdown, then the pair while the hold presses.
-    let log = commands(&started);
+    let log = scan_commands(&started);
     assert_eq!(
         log[..5],
         [
@@ -511,7 +540,7 @@ fn start_creates_a_utc_scan_session_and_captures_its_canonical_pair_during_the_h
 #[test]
 fn a_failed_capture_during_the_hold_stops_and_switches_the_light_off() {
     let started = start(book_board(), vec![failed()]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
 
     started.send(ControllerIntent::Start);
@@ -524,7 +553,7 @@ fn a_failed_capture_during_the_hold_stops_and_switches_the_light_off() {
         "{cause:?}"
     );
     started.until(|_| started.log().contains(&"LIGHT OFF".to_string()));
-    let log = commands(&started);
+    let log = scan_commands(&started);
     let position = |command: &str| log.iter().position(|entry| entry == command);
     let (Some(capture), Some(press)) = (position("session capture"), position("PRESS?")) else {
         panic!("no capture or baseline in {log:?}");
@@ -551,7 +580,7 @@ fn the_green_button_is_new_book_in_idle_start_in_ready_and_stop_while_active() {
     let gate = started.gate.lock().unwrap();
     // Inert in Setup: nothing homes and nothing stops.
     started.press_button_and_settle();
-    home(&started);
+    prepare(&started);
     assert_eq!(started.requested_states(), vec![1, 11]);
 
     started.press_button();
@@ -582,7 +611,7 @@ fn losing_the_cameras_mid_home_keeps_homing_until_the_home_finishes() {
     // The board stays homing until the test ends the run.
     board.settle_after_one_read.clear();
     let started = start(board, vec![]);
-    started.send(ControllerIntent::Home);
+    started.send(ControllerIntent::Prepare);
     started.until(|snapshot| snapshot.screen == MachineScreen::Homing);
 
     started
@@ -611,7 +640,7 @@ fn losing_the_cameras_mid_home_keeps_homing_until_the_home_finishes() {
 #[test]
 fn the_led_follows_setup_idle_ready_scanning_and_stop() {
     let started = start(homing_board(), vec![pair(1)]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
     started.send(ControllerIntent::Start);
     started.until(|snapshot| {
@@ -641,7 +670,7 @@ fn the_led_follows_setup_idle_ready_scanning_and_stop() {
 #[test]
 fn stop_during_the_first_capture_switches_the_light_off_and_does_not_block_home() {
     let started = start(book_board(), vec![pair(1), pair(2)]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
     // The Cameras never answer while the test holds the gate.
     let gate = started.gate.lock().unwrap();
@@ -660,7 +689,7 @@ fn stop_during_the_first_capture_switches_the_light_off_and_does_not_block_home(
     started.send(ControllerIntent::ClearStop);
     started.until(|snapshot| snapshot.stop.is_none());
 
-    home(&started);
+    prepare(&started);
     drop(gate);
     // The late pair belongs to the ended session; the workflow carries on.
     ready(&started, 200);
@@ -685,7 +714,7 @@ fn stop_during_the_first_capture_switches_the_light_off_and_does_not_block_home(
 #[test]
 fn stop_then_clear_stop_returns_to_idle_without_another_home() {
     let started = start(homing_board(), vec![pair(1)]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
     started.send(ControllerIntent::Start);
     started.until(|snapshot| scanning(snapshot).is_some());
@@ -702,7 +731,12 @@ fn stop_then_clear_stop_returns_to_idle_without_another_home() {
     started.send(ControllerIntent::ClearStop);
     let cleared = started.until(|snapshot| snapshot.stop.is_none());
 
-    assert_eq!(cleared.screen, MachineScreen::Idle);
+    assert_eq!(
+        cleared.screen,
+        MachineScreen::Idle,
+        "the calibration survives Stop"
+    );
+    assert!(cleared.calibration.is_some());
     assert_eq!(
         started.sessions().len(),
         1,
@@ -718,7 +752,7 @@ fn stop_then_clear_stop_returns_to_idle_without_another_home() {
 #[test]
 fn a_lift_axis_reconnect_accepts_the_new_epochs_native_homed_report() {
     let started = start(homing_board(), vec![]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
 
     started.send(ControllerIntent::ReconnectLiftAxis);
@@ -749,22 +783,68 @@ fn pressure_readings_reach_the_snapshot() {
 }
 
 #[test]
-fn already_homed_startup_skips_home_but_manual_home_is_still_available() {
+fn native_homed_evidence_still_needs_prepare_which_is_offered_again_from_idle() {
     let mut board = homing_board();
     board.set_bool(IS_HOMED, true);
     let started = start(board, vec![]);
-    started.until(|snapshot| snapshot.screen == MachineScreen::Idle);
-    assert_eq!(
-        started.requested_states(),
-        vec![1],
-        "only the connection gate idles"
-    );
-    assert_eq!(started.log(), vec!["LED Blue"]);
-    home(&started);
+    let trusted = started.until(|snapshot| {
+        snapshot
+            .lift_axis
+            .telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.fresh)
+    });
+    assert!(matches!(trusted.screen, MachineScreen::Setup(_)));
+    assert_eq!(trusted.calibration, None);
+
+    prepare(&started);
     assert_eq!(
         started.requested_states(),
         vec![1, 11],
-        "Home from Idle is explicit"
+        "Prepare homes even with a native reference"
+    );
+    prepare(&started);
+    assert_eq!(
+        started.requested_states(),
+        vec![1, 11, 11],
+        "Prepare again from Idle"
+    );
+    let vacuum_ons = commands(&started)
+        .iter()
+        .filter(|command| *command == "VACUUM ON")
+        .count();
+    assert_eq!(vacuum_ons, 2, "and calibrates again");
+}
+
+#[test]
+fn losing_the_board_drops_the_calibration_and_start_is_refused_without_one() {
+    let started = start(homing_board(), vec![pair(1)]);
+    prepare(&started);
+    ready(&started, 200);
+
+    started
+        .button
+        .send(MachineEvent::Lost(SetupBlocker::new("Monospace unplugged")))
+        .unwrap();
+    let lost = started.until(|snapshot| snapshot.calibration.is_none());
+    started.send(ControllerIntent::Start);
+    // The board is gone, so nothing marks the Start handled: watch a while.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while let Ok(snapshot) = started
+        .controller
+        .recv_snapshot_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert!(scanning(&snapshot).is_none());
+    }
+
+    assert!(
+        matches!(lost.screen, MachineScreen::Setup(_)),
+        "{:?}",
+        lost.screen
+    );
+    assert!(
+        started.sessions().is_empty(),
+        "no Scan session without a calibration"
     );
 }
 
@@ -779,12 +859,20 @@ fn book_board() -> FakeFibre {
     board
 }
 
-/// The complete records in `scan.jsonl`; a line still being appended is skipped.
-fn attempt_log(directory: &std::path::Path) -> Vec<serde_json::Value> {
+/// The complete entries in `scan.jsonl`; a line still being appended is skipped.
+fn session_log(directory: &std::path::Path) -> Vec<serde_json::Value> {
     let log = fs::read_to_string(directory.join("scan.jsonl")).unwrap_or_default();
     log.split_inclusive('\n')
         .filter_map(|line| line.strip_suffix('\n'))
         .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The complete attempt records in `scan.jsonl`.
+fn attempt_log(directory: &std::path::Path) -> Vec<serde_json::Value> {
+    session_log(directory)
+        .into_iter()
+        .filter(|entry| entry["type"] == "attempt")
         .collect()
 }
 
@@ -797,10 +885,18 @@ fn commands(started: &Started) -> Vec<String> {
         .collect()
 }
 
+/// The commands from the Scan session's `LIGHT ON` on, after Machine preparation.
+fn scan_commands(started: &Started) -> Vec<String> {
+    commands(started)
+        .into_iter()
+        .skip_while(|entry| entry != "LIGHT ON")
+        .collect()
+}
+
 #[test]
 fn a_slow_board_reply_does_not_leave_the_next_lift_request_without_a_fresh_sample() {
     let started = start(book_board(), vec![pair(7)]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
     // Longer than the profile's telemetry max age: lift samples queue up
     // while the controller waits for the reply.
@@ -820,7 +916,7 @@ fn a_slow_board_reply_does_not_leave_the_next_lift_request_without_a_fresh_sampl
 fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next() {
     let started = start(book_board(), vec![pair(7), pair(8), pair(9)]);
     *started.vacuum_drop.lock().unwrap() = 2.0;
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
 
     started.send(ControllerIntent::Start);
@@ -860,8 +956,8 @@ fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next(
         "VACUUM ON",
         "FAN ON",
     ];
-    started.until(|_| commands(&started).len() >= expected.len());
-    assert_eq!(commands(&started)[..expected.len()], expected);
+    started.until(|_| scan_commands(&started).len() >= expected.len());
+    assert_eq!(scan_commands(&started)[..expected.len()], expected);
     // Arm once, then the Touchdown and every leg from the same contact height:
     // 10, 65, 60, 80, 100 and 105% of 200 mm above it.
     let board = started.opener.board.lock().unwrap();
@@ -886,9 +982,14 @@ fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next(
         assert!(i16::from(image.get_pixel(0, 0)[0]).abs_diff(value) <= 2);
     }
     assert!(!directory.join("0002.jpg").exists());
-    let log = attempt_log(directory);
-    assert_eq!(log.len(), 1, "{log:?}");
-    let record = &log[0];
+    let log = session_log(directory);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(
+        log[0]["type"], "calibration",
+        "written when the session starts"
+    );
+    assert_eq!(log[0]["vacuum_off_mbar"], 1000.0);
+    let record = &log[1];
     assert_eq!(record["result"], "turned");
     assert_eq!(
         (record["left_sequence"].as_u64(), record["attempt"].as_u64()),
@@ -896,7 +997,11 @@ fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next(
     );
     assert_eq!(record["baseline_mbar"], 1000.0);
     assert_eq!(record["touchdown_mm"], f64::from(CONTACT_MM));
-    assert_eq!(record["pickup_threshold_mbar"], 1.2);
+    let mbar = |key: &str| record[key].as_f64().unwrap();
+    assert!((mbar("pickup_threshold_mbar") - 1.05).abs() < 1e-3);
+    assert!((mbar("vacuum_working_threshold_mbar") - 0.5).abs() < 1e-3);
+    assert!((mbar("sealed_drop_mbar") - 2.0).abs() < 1e-3);
+    assert!((mbar("seal_lost_threshold_mbar") - 1.5).abs() < 1e-3);
     let at =
         |key: &str| chrono::DateTime::parse_from_rfc3339(record[key].as_str().unwrap()).unwrap();
     assert!(at("baseline_at") - at("vacuum_off_at") >= chrono::Duration::seconds(1));
@@ -905,7 +1010,7 @@ fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next(
 #[test]
 fn a_vacuum_fault_switches_all_off_logs_the_attempt_and_blocks_at_the_same_sequence_pair() {
     let started = start(book_board(), vec![pair(7)]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
 
     started.send(ControllerIntent::Start);
@@ -922,7 +1027,7 @@ fn a_vacuum_fault_switches_all_off_logs_the_attempt_and_blocks_at_the_same_seque
         }
     );
     assert_eq!((view.left_sequence, view.attempt), (0, 1));
-    assert!(commands(&started).contains(&"ALL OFF".to_string()));
+    assert!(scan_commands(&started).contains(&"ALL OFF".to_string()));
     assert_eq!(blocked.stop, None, "a pickup failure is not a Stop");
     let directory = view.directory.clone();
     started.until(|_| !attempt_log(&directory).is_empty());
@@ -936,10 +1041,10 @@ fn a_vacuum_fault_switches_all_off_logs_the_attempt_and_blocks_at_the_same_seque
 /// Pressure-baseline wait, with the session directory.
 fn mid_baseline_wait() -> (Started, std::path::PathBuf) {
     let started = start(book_board(), vec![pair(7)]);
-    home(&started);
+    prepare(&started);
     ready(&started, 200);
     started.send(ControllerIntent::Start);
-    started.until(|_| commands(&started).contains(&"VACUUM OFF".to_string()));
+    started.until(|_| scan_commands(&started).contains(&"VACUUM OFF".to_string()));
     let snapshot = started.until(|snapshot| scanning(snapshot).is_some());
     let directory = scanning(&snapshot).unwrap().directory.clone();
     (started, directory)
@@ -959,7 +1064,7 @@ fn stop_mid_attempt_logs_the_attempt_as_stopped() {
     assert!(log[0]["vacuum_off_at"].is_string());
     assert!(log[0]["baseline_mbar"].is_null());
     assert!(
-        !commands(&started).contains(&"PRESS?".to_string()),
+        !scan_commands(&started).contains(&"PRESS?".to_string()),
         "no baseline after Stop"
     );
 }
