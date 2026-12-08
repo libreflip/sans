@@ -428,7 +428,8 @@ impl ScanSession {
             (Step::Blocked(_) | Step::Starting, Input::Abort { park_mm }) => {
                 self.canonical = None;
                 let armed = step != Step::Starting;
-                match park_mm.filter(|_| armed && self.cycle.vacuum_off) {
+                let off = self.cycle.vacuum_off && !self.cycle.turn_blower_on;
+                match park_mm.filter(|_| armed && off) {
                     Some(position_mm) => {
                         self.cycle.step = Step::Parking;
                         let request = LiftRequest::MoveTo { position_mm };
