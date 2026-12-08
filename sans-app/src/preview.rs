@@ -95,7 +95,7 @@ fn load_texture(
 /// Show the Capture preview screen for `preview`.
 ///
 /// The action bar holds Stop beside the state's capture action, then `more`
-/// (Home and Exit). A latched Stop replaces the header status and leads the body.
+/// (Prepare and Exit). A latched Stop replaces the header status and leads the body.
 pub(crate) fn show_capture_preview(
     ui: &mut egui::Ui,
     context: &egui::Context,

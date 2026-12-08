@@ -145,6 +145,7 @@ fn latest_complete_pair(snapshot: &ControllerSnapshot) -> Option<&Arc<CapturePai
         MachineScreen::Scanning(view) => view.capture.latest_complete_pair.as_ref(),
         MachineScreen::Setup(_)
         | MachineScreen::Homing
+        | MachineScreen::CalibratingVacuum
         | MachineScreen::Idle
         | MachineScreen::PageWidth(_)
         | MachineScreen::Ready { .. }
@@ -177,7 +178,7 @@ fn show_controller(
     page_width_draft: &mut String,
 ) {
     let screen = snapshot.map(|snapshot| &snapshot.screen);
-    let home_allowed =
+    let prepare_allowed =
         snapshot.is_some_and(|snapshot| snapshot.scan_readiness == ScanReadiness::Enabled);
     if matches!(screen, Some(MachineScreen::Exited)) {
         context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -240,15 +241,15 @@ fn show_controller(
                     })
                     .and(reconnect)
                     .is_err();
-                    if home_allowed {
-                        closed |= workflow::home_action(ui, handle).is_err();
+                    if prepare_allowed {
+                        closed |= workflow::prepare_action(ui, handle, "Prepare").is_err();
                     }
                     exit(ui);
                 },
                 |ui, _| {
                     show_stop(ui, stop);
-                    if home_allowed {
-                        workflow::show_home_consent(ui);
+                    if prepare_allowed {
+                        workflow::show_prepare_consent(ui);
                     } else {
                         ui.label(
                             "Scanning is disabled. Non-actuating diagnostics remain available.",
@@ -268,8 +269,8 @@ fn show_controller(
         Some(MachineScreen::Setup(SetupState::Ready { diagnostics })) => {
             screen::show(
                 ui,
-                if home_allowed {
-                    header("Home required", egui::Color32::LIGHT_GREEN)
+                if prepare_allowed {
+                    header("Preparation required", egui::Color32::LIGHT_GREEN)
                 } else {
                     header("Machine ready", egui::Color32::LIGHT_GREEN)
                 },
@@ -283,16 +284,16 @@ fn show_controller(
                     })
                     .and(capture)
                     .is_err();
-                    if home_allowed {
-                        closed |= workflow::home_action(ui, handle).is_err();
+                    if prepare_allowed {
+                        closed |= workflow::prepare_action(ui, handle, "Prepare").is_err();
                     }
                     closed |= reconnect_action(ui, handle).is_err();
                     exit(ui);
                 },
                 |ui, _| {
                     show_stop(ui, stop);
-                    if home_allowed {
-                        workflow::show_home_consent(ui);
+                    if prepare_allowed {
+                        workflow::show_prepare_consent(ui);
                     }
                     for diagnostic in diagnostics {
                         ui.label(format!("{}: {}", diagnostic.component, diagnostic.summary));
@@ -305,17 +306,17 @@ fn show_controller(
             }
         }
         Some(MachineScreen::CapturePreview(preview)) => {
-            let mut home = Ok(());
-            // The controller refuses Home until a diagnostic capture finishes.
+            let mut prepare = Ok(());
+            // The controller refuses Prepare until a diagnostic capture finishes.
             let capturing = preview.status == sans_core::CaptureStatus::Capturing;
             let more = |ui: &mut egui::Ui| {
-                if home_allowed && !capturing {
-                    home = workflow::home_action(ui, handle);
+                if prepare_allowed && !capturing {
+                    prepare = workflow::prepare_action(ui, handle, "Prepare");
                 }
                 exit(ui);
             };
             let shown = show_capture_preview(ui, context, handle, preview, stop, textures, more);
-            if shown.and(home).is_err() {
+            if shown.and(prepare).is_err() {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -324,8 +325,14 @@ fn show_controller(
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+        Some(MachineScreen::CalibratingVacuum) => {
+            if workflow::show_calibrating(ui, handle, stop).is_err() {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         Some(MachineScreen::Idle) => {
-            if workflow::show_idle(ui, handle, stop, exit).is_err() {
+            let calibration = snapshot.and_then(|snapshot| snapshot.calibration.as_ref());
+            if workflow::show_idle(ui, handle, stop, calibration, exit).is_err() {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -378,6 +385,7 @@ fn screen_needs_polling(screen: Option<&MachineScreen>) -> bool {
             MachineScreen::Setup(SetupState::Ready { .. })
                 | MachineScreen::CapturePreview(_)
                 | MachineScreen::Homing
+                | MachineScreen::CalibratingVacuum
                 | MachineScreen::Idle
                 | MachineScreen::PageWidth(_)
                 | MachineScreen::Ready { .. }

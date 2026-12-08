@@ -21,7 +21,7 @@ pub fn recv_until(
 /// Bound for waits that include a whole connection gate: about 1273 descriptor
 /// round trips through real threads, which is slow under the emulated cross
 /// test job. Natively it completes in well under a second.
-pub const GATE_WAIT: Duration = Duration::from_secs(10);
+pub const GATE_WAIT: Duration = Duration::from_secs(20);
 
 /// Receive snapshots until one satisfies `predicate`, within `timeout`.
 pub fn recv_within(

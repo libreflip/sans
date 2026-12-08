@@ -1,8 +1,8 @@
 //! Page records and the attempt log of a Scan session directory.
 //!
 //! Each Page record is one quality-95 baseline JPEG under its zero-padded
-//! Sequence number. Each Capture attempt appends one line to
-//! `scan.jsonl`. Writes go straight to their final paths: no staging,
+//! Sequence number. The session's Vacuum calibration and then each Capture
+//! attempt append one line to `scan.jsonl`. Writes go straight to their final paths: no staging,
 //! fsync or manifest.
 
 use std::fs::OpenOptions;
@@ -14,11 +14,13 @@ use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use serde::Serialize;
 
+use super::calibration::VacuumCalibration;
 use crate::camera::{CapturePair, CapturedFrame};
 
 /// The attempt log's file name inside a Scan session directory.
 /// The Scan session's append-only JSON Lines log (`scan.jsonl`, libreflip/sans#48).
-/// Every line carries a `type`; Capture attempts are `"attempt"`.
+/// Every line carries a `type`: `"calibration"` first, then one `"attempt"`
+/// per Capture attempt.
 pub(super) const ATTEMPT_LOG: &str = "scan.jsonl";
 
 /// The JPEG quality of every Page record.
@@ -36,7 +38,7 @@ pub(super) enum AttemptResult {
     SealLost,
     /// The Pressure drop stayed below the Vacuum-working threshold.
     VacuumFault,
-    /// The pressure stream gave no verdict in time.
+    /// No pressure reading arrived during the dwell.
     NoVerdict,
     /// A lift, board or Camera step failed.
     Failed,
@@ -59,14 +61,23 @@ pub(super) struct AttemptRecord {
     /// When `PRESS?` answered with the Pressure baseline.
     pub(super) baseline_at: Option<String>,
     pub(super) baseline_mbar: Option<f32>,
+    /// Half the calibrated Unsealed drop.
     pub(super) vacuum_working_threshold_mbar: f32,
+    /// The calibrated Unsealed drop + 5σ.
     pub(super) pickup_threshold_mbar: f32,
+    /// The mean Pressure drop over the dwell once the page was acquired.
+    pub(super) sealed_drop_mbar: Option<f32>,
+    /// Halfway between the Unsealed and Sealed drops.
+    pub(super) seal_lost_threshold_mbar: Option<f32>,
     pub(super) touchdown_mm: Option<f32>,
     pub(super) press_current_a: Option<f32>,
-    /// When the classifier started, stationary at the classification anchor.
-    pub(super) classification_started_at: Option<String>,
-    /// When three samples at or above the Pickup threshold acquired the page.
+    /// When the dwell started, with vacuum and Flutter fan on in the hold.
+    pub(super) dwell_started_at: Option<String>,
+    /// When the confirming samples at the Pickup threshold acquired the page.
     pub(super) acquired_at: Option<String>,
+    /// When the suction box reached the classification anchor, where a lost
+    /// seal starts to count.
+    pub(super) classification_started_at: Option<String>,
     /// The lowest streamed pressure while classifying.
     pub(super) lowest_mbar: Option<f32>,
     /// The Pressure drop of the sample that completed the last verdict.
@@ -126,8 +137,20 @@ fn write_page(directory: &Path, sequence: u32, frame: &CapturedFrame) -> io::Res
     std::fs::write(page_path(directory, sequence), jpeg)
 }
 
+/// Append the Scan session's Vacuum calibration entry.
+pub(super) fn append_calibration(
+    directory: &Path,
+    calibration: &VacuumCalibration,
+) -> io::Result<()> {
+    append_line(directory, calibration)
+}
+
 fn append_attempt(directory: &Path, record: &AttemptRecord) -> io::Result<()> {
-    let mut line = serde_json::to_vec(record)?;
+    append_line(directory, record)
+}
+
+fn append_line(directory: &Path, entry: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
     OpenOptions::new()
         .create(true)
@@ -222,6 +245,32 @@ mod tests {
         assert_eq!(lines[1]["left_sequence"], 2);
         assert_eq!(lines[1]["touchdown_mm"], serde_json::Value::Null);
         assert!(lines.iter().all(|line| line["type"] == "attempt"));
+    }
+
+    #[test]
+    fn the_calibration_entry_is_one_typed_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let calibration = VacuumCalibration {
+            vacuum_off_mbar: 1000.0,
+            vacuum_on_mbar: 999.0,
+            unsealed_drop_mbar: 1.0,
+            sigma_mbar: 0.5,
+        };
+
+        append_calibration(dir.path(), &calibration).unwrap();
+
+        let log = std::fs::read_to_string(dir.path().join(ATTEMPT_LOG)).unwrap();
+        let line: serde_json::Value = serde_json::from_str(log.trim_end()).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({
+                "type": "calibration",
+                "vacuum_off_mbar": 1000.0,
+                "vacuum_on_mbar": 999.0,
+                "unsealed_drop_mbar": 1.0,
+                "sigma_mbar": 0.5,
+            })
+        );
     }
 
     #[test]

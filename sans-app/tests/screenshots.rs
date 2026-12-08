@@ -37,7 +37,7 @@ fn write_headless_fixture_renders() {
             }
         }
     }
-    // The scan workflow, from Home consent to the first Capture pair.
+    // The scan workflow, from Prepare consent to the first Capture pair.
     let scanner_renderer = renderer("headless fixture renders")
         .expect("SANS_SCREENSHOT_DIR is set but no wgpu adapter can render");
     let mut session = Session::scanner_rendered(portrait_full_frame(), T1, Some(scanner_renderer));
@@ -47,8 +47,10 @@ fn write_headless_fixture_renders() {
             .save(directory.join(format!("headless-fixture-T1-{name}.png")))
             .unwrap();
     };
-    shoot(&mut session, "home-required");
-    session.tap_label("Home lift axis");
+    shoot(&mut session, "preparation-required");
+    session.tap_label("Prepare");
+    session.wait_for_label("Calibrating vacuum...");
+    shoot(&mut session, "calibrating-vacuum");
     session.wait_for_label("Idle");
     shoot(&mut session, "idle");
     session.tap_label("New Book");

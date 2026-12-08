@@ -1,5 +1,6 @@
-//! The operator workflow: Home consent, Idle, page width, Ready and the
-//! Scan session started from it.
+//! The operator workflow: Prepare consent, Machine preparation (Home, then
+//! Vacuum calibration), Idle, page width, Ready and the Scan session started
+//! from it.
 //!
 //! The controller owns one [`Workflow`] value. Screens, the status LED and
 //! the physical button are projections of it, never parallel state.
@@ -11,6 +12,7 @@ use std::time::{Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 
+use super::calibration::{Calibrator, VacuumCalibration};
 use super::cycle::Cycle;
 use super::{CaptureStatus, ControllerIntent, Led};
 use crate::camera::CapturePair;
@@ -19,15 +21,17 @@ use crate::lift::{LiftFault, LiftOutcome, OperationId};
 
 /// Where the operator is in the journey from boot to a running Scan session.
 pub(super) enum Workflow {
-    /// Waiting for live devices and a valid native position reference.
-    /// Home is available with explicit consent when a reference is needed.
+    /// Waiting for live devices, Position trust and a Vacuum calibration.
+    /// Prepare is available with explicit consent.
     Setup {
-        /// Why the last Home operation failed, if it did.
-        home_failure: Option<String>,
+        /// Why the last Machine preparation failed, if it did.
+        failure: Option<String>,
     },
-    /// Native Home is running with the operator's consent.
+    /// Machine preparation's native Home is running with the operator's consent.
     Homing(OperationId),
-    /// Position trust is held and no book is being prepared.
+    /// Machine preparation's Vacuum calibration is running at the Home position.
+    Calibrating(Box<Calibrator>),
+    /// Position trust and a Vacuum calibration are held and no book is being prepared.
     Idle,
     /// The operator is entering the book's page width.
     PageWidth {
@@ -47,7 +51,7 @@ pub(super) enum Workflow {
 
 impl Workflow {
     pub(super) fn setup() -> Self {
-        Self::Setup { home_failure: None }
+        Self::Setup { failure: None }
     }
 
     /// The intent the physical button stands for in this state: New Book
@@ -57,7 +61,9 @@ impl Workflow {
         match self {
             Self::Idle => Some(ControllerIntent::NewBook),
             Self::Ready { .. } => Some(ControllerIntent::Start),
-            Self::Homing(_) | Self::Scanning(_) => Some(ControllerIntent::Stop),
+            Self::Homing(_) | Self::Calibrating(_) | Self::Scanning(_) => {
+                Some(ControllerIntent::Stop)
+            }
             Self::Setup { .. } | Self::PageWidth { .. } => None,
         }
     }
@@ -68,7 +74,7 @@ impl Workflow {
             return Led::Red;
         }
         match self {
-            Self::Homing(_) | Self::Scanning(_) => Led::Amber,
+            Self::Homing(_) | Self::Calibrating(_) | Self::Scanning(_) => Led::Amber,
             Self::Ready { .. } => Led::Green,
             Self::Setup { .. } | Self::Idle | Self::PageWidth { .. } => Led::Blue,
         }
@@ -82,24 +88,25 @@ impl Workflow {
         }
     }
 
-    /// The running Scan session's next Capture-cycle deadline.
+    /// The running Scan session's or Vacuum calibration's next deadline.
     pub(super) fn cycle_wakeup(&self) -> Option<Instant> {
         match self {
             Self::Scanning(session) => session.next_wakeup(),
+            Self::Calibrating(calibrator) => calibrator.next_wakeup(),
             _ => None,
         }
     }
 
     /// Fold in the finish of a lift operation; true when it was this
-    /// workflow's Home. A Stop is shown by the Stop status, so it leaves no
-    /// Home failure of its own.
+    /// workflow's Home. A completed Home goes on to Vacuum calibration. A
+    /// Stop is shown by the Stop status, so it leaves no failure of its own.
     pub(super) fn home_finished(&mut self, id: OperationId, outcome: &LiftOutcome) -> bool {
         if !matches!(self, Self::Homing(homing) if *homing == id) {
             return false;
         }
-        let home_failure = match outcome {
+        let failure = match outcome {
             LiftOutcome::Completed(_) => {
-                *self = Self::Idle;
+                *self = Self::Calibrating(Box::new(Calibrator::new()));
                 return true;
             }
             LiftOutcome::Fault(LiftFault::Stopped(_)) => None,
@@ -109,8 +116,29 @@ impl Workflow {
             LiftOutcome::Fault(fault) => Some(format!("Home failed: {fault:?}")),
             LiftOutcome::Cancelled { .. } => Some("Home was cancelled".into()),
         };
-        *self = Self::Setup { home_failure };
+        *self = Self::Setup { failure };
         true
+    }
+
+    /// End Machine preparation with the Vacuum calibration's outcome: Idle
+    /// with the calibration it returns, or Setup with the reason.
+    pub(super) fn calibration_finished(
+        &mut self,
+        result: Result<VacuumCalibration, String>,
+    ) -> Option<VacuumCalibration> {
+        match result {
+            Ok(calibration) => {
+                log::info!("Vacuum calibration finished: {calibration:?}");
+                *self = Self::Idle;
+                Some(calibration)
+            }
+            Err(reason) => {
+                *self = Self::Setup {
+                    failure: Some(format!("Vacuum calibration failed: {reason}")),
+                };
+                None
+            }
+        }
     }
 }
 
@@ -136,7 +164,12 @@ pub(super) struct ScanSession {
 }
 
 impl ScanSession {
-    pub(super) fn new(directory: PathBuf, page_width_mm: u16, pickup: &PickupProfile) -> Self {
+    pub(super) fn new(
+        directory: PathBuf,
+        page_width_mm: u16,
+        pickup: &PickupProfile,
+        calibration: VacuumCalibration,
+    ) -> Self {
         Self {
             directory,
             page_width_mm,
@@ -146,7 +179,7 @@ impl ScanSession {
             previous: None,
             capture: CaptureStatus::Ready,
             lift_op: None,
-            cycle: Cycle::new(pickup),
+            cycle: Cycle::new(pickup, calibration),
         }
     }
 }
@@ -177,12 +210,17 @@ mod tests {
 
     use super::*;
 
-    fn pickup() -> PickupProfile {
-        PickupProfile {
-            vacuum_working_drop_mbar: 0.5,
-            pickup_drop_mbar: 1.2,
+    fn session() -> ScanSession {
+        let calibration = VacuumCalibration {
+            vacuum_off_mbar: 1000.0,
+            vacuum_on_mbar: 999.0,
+            unsealed_drop_mbar: 1.0,
+            sigma_mbar: 0.05,
+        };
+        let pickup = PickupProfile {
             confirmation_samples: 3,
-        }
+        };
+        ScanSession::new(PathBuf::new(), 200, &pickup, calibration)
     }
 
     #[test]
@@ -203,11 +241,14 @@ mod tests {
 
     #[test]
     fn button_means_new_book_start_or_stop_and_is_otherwise_inert() {
-        let session = || ScanSession::new(PathBuf::new(), 200, &pickup());
         let cases = [
             (Workflow::setup(), None),
             (
                 Workflow::Homing(OperationId(1)),
+                Some(ControllerIntent::Stop),
+            ),
+            (
+                Workflow::Calibrating(Box::new(Calibrator::new())),
                 Some(ControllerIntent::Stop),
             ),
             (Workflow::Idle, Some(ControllerIntent::NewBook)),
@@ -240,15 +281,18 @@ mod tests {
         assert_eq!(ready.led(false), Led::Green);
         assert_eq!(Workflow::Homing(OperationId(1)).led(false), Led::Amber);
         assert_eq!(
-            Workflow::Scanning(Box::new(ScanSession::new(PathBuf::new(), 200, &pickup())))
-                .led(false),
+            Workflow::Calibrating(Box::new(Calibrator::new())).led(false),
+            Led::Amber
+        );
+        assert_eq!(
+            Workflow::Scanning(Box::new(session())).led(false),
             Led::Amber
         );
         assert_eq!(ready.led(true), Led::Red);
     }
 
     #[test]
-    fn only_this_workflows_home_finishes_it() {
+    fn only_this_workflows_home_finishes_it_and_calibration_follows() {
         let mut workflow = Workflow::Homing(OperationId(2));
         assert!(!workflow.home_finished(OperationId(1), &LiftOutcome::Completed(None)));
         assert!(matches!(workflow, Workflow::Homing(_)));
@@ -259,11 +303,14 @@ mod tests {
         ));
         assert!(matches!(
             &workflow,
-            Workflow::Setup { home_failure: Some(reason) } if reason == "Home failed: not homed"
+            Workflow::Setup { failure: Some(reason) } if reason == "Home failed: not homed"
         ));
 
         let mut workflow = Workflow::Homing(OperationId(3));
         workflow.home_finished(OperationId(3), &LiftOutcome::Completed(None));
-        assert!(matches!(workflow, Workflow::Idle));
+        assert!(
+            matches!(workflow, Workflow::Calibrating(_)),
+            "Home goes on to calibrate"
+        );
     }
 }

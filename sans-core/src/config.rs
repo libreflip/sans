@@ -12,7 +12,7 @@ use thiserror::Error;
 pub const MACHINE_PROFILE_TEMPLATE: &str = include_str!("../../sans.example.toml");
 
 /// The only Machine-profile schema version this build reads.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const MAX_CLASSIFICATION_START_PERCENT: f32 = 10.0;
 const MAX_WIGGLE_START_PERCENT: f32 = 65.0;
 const MAX_WIGGLE_RETREAT_PERCENT: f32 = 5.0;
@@ -40,7 +40,7 @@ const CAMERA_FRAME_HEIGHT: u32 = 2160;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineProfile {
-    /// On-disk schema version. This build accepts only version 4.
+    /// On-disk schema version. This build accepts only version 5.
     pub schema_version: u32,
     /// Absolute or profile-relative root for Scan session directories.
     pub data_root: PathBuf,
@@ -263,14 +263,11 @@ pub struct TimeoutProfile {
     pub stop_terminal_ms: u64,
 }
 
-/// Pressure-drop classifier tuning for one Capture attempt.
+/// Pressure-drop classifier tuning for one Capture attempt. The thresholds
+/// themselves come from Vacuum calibration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PickupProfile {
-    /// Minimum Pressure drop showing that the vacuum system works.
-    pub vacuum_working_drop_mbar: f32,
-    /// Higher Pressure drop showing that a page is sealed.
-    pub pickup_drop_mbar: f32,
     /// Consecutive samples required for a classification.
     pub confirmation_samples: u32,
 }
@@ -362,8 +359,8 @@ pub enum StartupError {
     /// The profile uses schema version 1, which named the retired Ligature board.
     #[error(
         "Machine profile at {path} uses retired schema version 1: remove boards.ligature_path, \
-         add the required [odrive] section, follow the schema version 2 guidance and set \
-         schema_version = 4; compare with the regenerated template (move this file aside and \
+         add the required [odrive] section, follow the schema version 2 and 4 guidance and set \
+         schema_version = 5; compare with the regenerated template (move this file aside and \
          restart Sans to write a fresh one)"
     )]
     ProfileVersionRetired {
@@ -376,7 +373,8 @@ pub enum StartupError {
          velocity_limit_mm_s, acceleration_limit_mm_s2 and deceleration_limit_mm_s2 from \
          [odrive.lift_axis] (the ODrive's own limits apply), replace motion.touchdown_press_percent \
          with motion.touchdown_press_current_a in amps, negate and swap travel bounds, \
-         flip direction normal/reversed, and set schema_version = 4"
+         flip direction normal/reversed, remove pickup.vacuum_working_drop_mbar and \
+         pickup.pickup_drop_mbar, and set schema_version = 5"
     )]
     ProfileVersion2Retired {
         /// Selected Machine-profile path.
@@ -387,13 +385,24 @@ pub enum StartupError {
         If the lift bounds are positive-down, flip direction normal/reversed and set \
         odrive.lift_axis.travel_minimum_mm = -old travel_maximum_mm and \
         travel_maximum_mm = -old travel_minimum_mm. Keep already negative-down bounds unchanged. \
-        Then set schema_version = 4")]
+        Remove pickup.vacuum_working_drop_mbar and pickup.pickup_drop_mbar. \
+        Then set schema_version = 5")]
     ProfileVersion3Retired {
         /// Selected Machine-profile path.
         path: PathBuf,
     },
+    /// Version 4 held commissioned pickup thresholds; Vacuum calibration measures them now.
+    #[error(
+        "Machine profile at {path} uses schema version 4: remove pickup.vacuum_working_drop_mbar \
+        and pickup.pickup_drop_mbar (Machine preparation now calibrates the pickup thresholds), \
+        then set schema_version = 5"
+    )]
+    ProfileVersion4Retired {
+        /// Selected Machine-profile path.
+        path: PathBuf,
+    },
     /// The profile's schema version is missing or not one this build reads.
-    #[error("Machine profile at {path} has unsupported schema_version {found}; this build reads only schema_version = 4")]
+    #[error("Machine profile at {path} has unsupported schema_version {found}; this build reads only schema_version = 5")]
     ProfileVersionUnsupported {
         /// Selected Machine-profile path.
         path: PathBuf,
@@ -512,6 +521,9 @@ fn check_schema_version(path: &Path, source: &str) -> Result<(), StartupError> {
         Some(toml::Value::Integer(3)) => Err(StartupError::ProfileVersion3Retired {
             path: path.to_path_buf(),
         }),
+        Some(toml::Value::Integer(4)) => Err(StartupError::ProfileVersion4Retired {
+            path: path.to_path_buf(),
+        }),
         found => Err(StartupError::ProfileVersionUnsupported {
             path: path.to_path_buf(),
             found: found.map_or_else(|| "missing".into(), ToString::to_string),
@@ -589,19 +601,6 @@ fn validate_profile(profile: &MachineProfile) -> Vec<String> {
         &mut problems,
     );
 
-    validate_positive_finite(
-        "pickup.vacuum_working_drop_mbar",
-        profile.pickup.vacuum_working_drop_mbar,
-        &mut problems,
-    );
-    validate_positive_finite(
-        "pickup.pickup_drop_mbar",
-        profile.pickup.pickup_drop_mbar,
-        &mut problems,
-    );
-    if profile.pickup.vacuum_working_drop_mbar >= profile.pickup.pickup_drop_mbar {
-        problems.push("pickup thresholds must be ordered".into());
-    }
     if profile.pickup.confirmation_samples == 0 {
         problems.push("pickup.confirmation_samples must be positive".into());
     }

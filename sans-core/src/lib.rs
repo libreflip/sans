@@ -30,7 +30,7 @@ pub use crate::controller::{
     bootstrap, CapturePreview, CaptureStatus, ControllerClosed, ControllerHandle, ControllerIntent,
     ControllerMachine, ControllerSnapshot, Led, LiftAxisStatus, MachineBoard, MachineEvent,
     MachineFactory, MachineScreen, OpenedBoard, PageWidthEntry, Relay, ScanReadiness, ScanView,
-    SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary,
+    SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary, VacuumCalibration,
 };
 pub use crate::hardware::{
     ConnectionEpoch, HwError, MonospaceClient, MonospaceConnection, MonospaceEvent,

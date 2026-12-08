@@ -175,23 +175,46 @@ impl FixtureFactory {
     }
 }
 
-/// A Monospace that answers every command and never reports an event.
-struct QuietBoard;
+/// A Monospace that answers every command and reports only streamed
+/// pressure: 1000 mbar, 1 mbar lower while the vacuum runs, so Vacuum
+/// calibration succeeds.
+#[derive(Default)]
+struct QuietBoard {
+    vacuum: bool,
+    streaming: bool,
+    last_reading: Option<std::time::Instant>,
+}
 
 impl MachineBoard for QuietBoard {
     fn all_off(&mut self, _within: Duration) -> Result<(), String> {
+        self.vacuum = false;
         Ok(())
     }
 
     fn poll(&mut self) -> Option<MachineEvent> {
-        None
+        // A reading every 10 ms; always answering would starve the inbox.
+        let due = self
+            .last_reading
+            .is_none_or(|last| last.elapsed() >= Duration::from_millis(10));
+        if !(self.streaming && due) {
+            return None;
+        }
+        self.last_reading = Some(std::time::Instant::now());
+        Some(MachineEvent::Pressure(if self.vacuum {
+            999.0
+        } else {
+            1_000.0
+        }))
     }
 
     fn set_light(&mut self, _on: bool) -> Result<(), String> {
         Ok(())
     }
 
-    fn set_relay(&mut self, _relay: Relay, _on: bool) -> Result<(), String> {
+    fn set_relay(&mut self, relay: Relay, on: bool) -> Result<(), String> {
+        if relay == Relay::Vacuum {
+            self.vacuum = on;
+        }
         Ok(())
     }
 
@@ -199,7 +222,8 @@ impl MachineBoard for QuietBoard {
         Ok(1_000.0)
     }
 
-    fn set_pressure_stream(&mut self, _on: bool) -> Result<(), String> {
+    fn set_pressure_stream(&mut self, on: bool) -> Result<(), String> {
+        self.streaming = on;
         Ok(())
     }
 }
@@ -227,7 +251,7 @@ impl MachineFactory for FixtureFactory {
         let Self::Scanner { .. } = self else {
             return None;
         };
-        let board: Box<dyn MachineBoard> = Box::new(QuietBoard);
+        let board: Box<dyn MachineBoard> = Box::<QuietBoard>::default();
         Some(Ok((board, SetupDiagnostic::ready("Monospace", "fixture"))))
     }
 

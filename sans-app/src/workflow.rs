@@ -1,5 +1,6 @@
-//! Workflow screens: Home consent, Homing, Idle, page-width entry, Ready and
-//! the running Scan session.
+//! Workflow screens: Prepare consent, Machine preparation (Homing, then
+//! Vacuum calibration), Idle, page-width entry, Ready and the running Scan
+//! session.
 //!
 //! Every screen keeps Stop first in the fixed action bar. The page-width
 //! draft is the only state held here; the controller checks the value.
@@ -9,6 +10,7 @@ use std::time::Duration;
 use eframe::egui;
 use sans_core::{
     ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanView, StopStatus,
+    VacuumCalibration,
 };
 
 use crate::preview::{render_four_views, PreviewTextures};
@@ -42,21 +44,46 @@ fn intent_action(
     Ok(())
 }
 
-/// The Home consent action for the Setup screens.
-pub(crate) fn home_action(
+/// The Prepare consent action, labelled for the Setup screens or Idle.
+pub(crate) fn prepare_action(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
+    label: &str,
 ) -> Result<(), ControllerClosed> {
-    intent_action(ui, handle, "Home lift axis", ControllerIntent::Home)
+    intent_action(ui, handle, label, ControllerIntent::Prepare)
 }
 
-/// What Home consent means, for the Setup screen bodies.
-pub(crate) fn show_home_consent(ui: &mut egui::Ui) {
+/// What Prepare consent means, for the Setup and Idle screen bodies.
+pub(crate) fn show_prepare_consent(ui: &mut egui::Ui) {
     ui.label(
-        "Home moves the suction box up to establish its position reference. \
-         Keep hands clear of the machine, then press Home lift axis.",
+        "Prepare homes the lift, then runs the vacuum for about 5 s. \
+         Keep hands clear of the machine, then press Prepare.",
     );
     ui.add_space(12.0);
+}
+
+/// A Machine preparation step in progress: only Stop is offered.
+fn show_preparing(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+    stop: Option<&StopStatus>,
+    (title, indicator, body): (&str, &str, &str),
+) -> Result<(), ControllerClosed> {
+    let mut result = Ok(());
+    screen::show(
+        ui,
+        stop_header(stop).unwrap_or_else(|| Header::new(title, egui::Color32::YELLOW).busy()),
+        |ui| {
+            result = stop_actions(ui, handle, stop, |ui| {
+                screen::action_indicator(ui, indicator);
+            });
+        },
+        |ui, _| {
+            show_stop(ui, stop);
+            ui.label(body);
+        },
+    );
+    result
 }
 
 pub(crate) fn show_homing(
@@ -64,28 +91,41 @@ pub(crate) fn show_homing(
     handle: &ControllerHandle,
     stop: Option<&StopStatus>,
 ) -> Result<(), ControllerClosed> {
-    let mut result = Ok(());
-    screen::show(
+    show_preparing(
         ui,
-        stop_header(stop)
-            .unwrap_or_else(|| Header::new("Homing lift axis...", egui::Color32::YELLOW).busy()),
-        |ui| {
-            result = stop_actions(ui, handle, stop, |ui| {
-                screen::action_indicator(ui, "Homing...");
-            });
-        },
-        |ui, _| {
-            show_stop(ui, stop);
-            ui.label("The suction box is moving to its Home reference. Press Stop to halt it.");
-        },
-    );
-    result
+        handle,
+        stop,
+        (
+            "Homing lift axis...",
+            "Homing...",
+            "The suction box is moving to its Home reference. Press Stop to halt it.",
+        ),
+    )
+}
+
+pub(crate) fn show_calibrating(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+    stop: Option<&StopStatus>,
+) -> Result<(), ControllerClosed> {
+    show_preparing(
+        ui,
+        handle,
+        stop,
+        (
+            "Calibrating vacuum...",
+            "Calibrating...",
+            "The vacuum runs for about 5 s with the suction box at Home, to measure \
+             the pickup thresholds. Keep the suction box clear. Press Stop to halt it.",
+        ),
+    )
 }
 
 pub(crate) fn show_idle(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
     stop: Option<&StopStatus>,
+    calibration: Option<&VacuumCalibration>,
     exit: impl FnOnce(&mut egui::Ui),
 ) -> Result<(), ControllerClosed> {
     let mut result = Ok(());
@@ -96,15 +136,22 @@ pub(crate) fn show_idle(
             let mut actions = Ok(());
             result = stop_actions(ui, handle, stop, |ui| {
                 actions = intent_action(ui, handle, "New Book", ControllerIntent::NewBook)
-                    .and(home_action(ui, handle));
+                    .and(prepare_action(ui, handle, "Prepare again"));
             })
             .and(actions);
             exit(ui);
         },
         |ui, _| {
             show_stop(ui, stop);
-            ui.label("Position trust is held. Press New Book or the green button to scan a book.");
-            show_home_consent(ui);
+            ui.label("The machine is prepared. Press New Book or the green button to scan a book.");
+            if let Some(calibration) = calibration {
+                ui.label(format!(
+                    "Vacuum calibration: Unsealed drop {:.2} mbar, σ {:.3} mbar",
+                    calibration.unsealed_drop_mbar, calibration.sigma_mbar
+                ));
+            }
+            ui.add_space(12.0);
+            show_prepare_consent(ui);
         },
     );
     result
