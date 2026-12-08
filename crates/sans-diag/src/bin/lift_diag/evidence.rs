@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sans_core::{
+use sans_odrive::{
     FibreConnection, FibreOpener, OpenRequest, PacketReader, PacketWriter, TelemetrySample,
 };
 use serde::Serialize;

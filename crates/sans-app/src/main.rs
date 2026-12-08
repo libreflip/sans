@@ -178,7 +178,7 @@ impl<CameraMachine: ControllerMachine> ControllerMachine for BootstrapMachine<Ca
 impl<CameraFactory: MachineFactory> MachineFactory for BootstrapMachineFactory<CameraFactory> {
     type Machine = BootstrapMachine<CameraFactory::Machine>;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
         self.cameras.odrive_opener()
     }
 
@@ -271,8 +271,8 @@ impl ControllerMachine for UnsupportedCameraMachine {
 impl MachineFactory for UnsupportedCameraFactory {
     type Machine = UnsupportedCameraMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(sans_core::UsbFibreOpener)
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::UsbFibreOpener)
     }
 
     fn open(

@@ -43,8 +43,8 @@ struct RecordingFactory {
 impl MachineFactory for RecordingFactory {
     type Machine = NoCaptureMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(support::fake_fibre::FakeOpener::absent())
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::fake_fibre::FakeOpener::absent())
     }
 
     fn open(
@@ -65,8 +65,8 @@ struct NonSendMachineFactory;
 impl MachineFactory for NonSendMachineFactory {
     type Machine = NonSendMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(support::fake_fibre::FakeOpener::absent())
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::fake_fibre::FakeOpener::absent())
     }
 
     fn open(
@@ -133,8 +133,8 @@ impl ControllerMachine for PollingMachine {
 impl MachineFactory for PollingFactory {
     type Machine = PollingMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(support::fake_fibre::FakeOpener::absent())
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::fake_fibre::FakeOpener::absent())
     }
 
     fn open(
@@ -210,8 +210,8 @@ fn assert_polling_controller_blocks(
 impl MachineFactory for PanickingFactory {
     type Machine = NoCaptureMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(support::fake_fibre::FakeOpener::absent())
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::fake_fibre::FakeOpener::absent())
     }
 
     fn open(
@@ -225,8 +225,8 @@ impl MachineFactory for PanickingFactory {
 impl MachineFactory for BlockingDropFactory {
     type Machine = BlockingDropMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(support::fake_fibre::FakeOpener::absent())
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::fake_fibre::FakeOpener::absent())
     }
 
     fn open(
@@ -246,8 +246,8 @@ impl MachineFactory for BlockingDropFactory {
 impl MachineFactory for BlockingFactory {
     type Machine = NoCaptureMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(support::fake_fibre::FakeOpener::absent())
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::fake_fibre::FakeOpener::absent())
     }
 
     fn open(
