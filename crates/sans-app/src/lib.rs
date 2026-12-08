@@ -163,6 +163,7 @@ fn latest_complete_pair(snapshot: &ControllerSnapshot) -> Option<&Arc<CapturePai
         MachineScreen::Scanning(view) => view.capture.latest_complete_pair.as_ref(),
         MachineScreen::Setup(_)
         | MachineScreen::Homing
+        | MachineScreen::CalibratingVacuum
         | MachineScreen::Idle
         | MachineScreen::PageWidth(_)
         | MachineScreen::Ready { .. }
@@ -201,7 +202,7 @@ fn show_controller(
         page_width_draft,
     } = screens;
     let screen = snapshot.map(|snapshot| &snapshot.screen);
-    let home_allowed =
+    let prepare_allowed =
         snapshot.is_some_and(|snapshot| snapshot.scan_readiness == ScanReadiness::Enabled);
     if matches!(screen, Some(MachineScreen::Exited)) {
         context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -254,10 +255,14 @@ fn show_controller(
                 show_setup(ui, handle, snapshot.unwrap(), setup, diagnostics, exit)
             }
             Some(MachineScreen::CapturePreview(preview)) => {
-                show_capture_preview(ui, handle, preview, finder, home_allowed, exit)
+                show_capture_preview(ui, handle, preview, finder, prepare_allowed, exit)
             }
             Some(MachineScreen::Homing) => workflow::show_homing(ui, handle),
-            Some(MachineScreen::Idle) => workflow::show_idle(ui, handle, exit),
+            Some(MachineScreen::CalibratingVacuum) => workflow::show_calibrating(ui, handle),
+            Some(MachineScreen::Idle) => {
+                let calibration = snapshot.and_then(|snapshot| snapshot.calibration.as_ref());
+                workflow::show_idle(ui, handle, calibration, exit)
+            }
             Some(MachineScreen::PageWidth(entry)) => {
                 workflow::show_page_width(ui, handle, entry, page_width_draft, exit)
             }
@@ -287,14 +292,14 @@ fn show_setup(
     diagnostics: &mut bool,
     exit: impl FnOnce(&mut egui::Ui),
 ) -> Result<(), ControllerClosed> {
-    let home = snapshot.scan_readiness == ScanReadiness::Enabled;
+    let prepare = snapshot.scan_readiness == ScanReadiness::Enabled;
     let ready = matches!(setup, SetupState::Ready { .. });
-    let consent = home && ready && !*diagnostics;
+    let consent = prepare && ready && !*diagnostics;
     let header = if !ready {
         Header::warning("Setup blocked")
     } else if consent {
-        Header::new("Home required", Icon::Home)
-    } else if home {
+        Header::new("Preparation required", Icon::Home)
+    } else if prepare {
         Header::new("Diagnostics", Icon::Info)
     } else {
         Header::new("Machine ready", Icon::Check)
@@ -303,28 +308,28 @@ fn show_setup(
     screen::show(
         ui,
         header,
-        if ready || home { 2 } else { 1 },
+        if ready || prepare { 2 } else { 1 },
         |ui| {
             if consent {
                 if screen::button(ui, "Diagnostics", Some(Icon::Info), Key::Normal).clicked() {
                     *diagnostics = true;
                 }
-            } else if home && ready {
+            } else if prepare && ready {
                 result = ui.columns_const(|[left, right]| {
                     if screen::button(left, "Back", Some(Icon::Back), Key::Normal).clicked() {
                         *diagnostics = false;
                     }
                     reconnect_action(right, handle)
                 });
-            } else if ready || home {
+            } else if ready || prepare {
                 result = reconnect_action(ui, handle);
             }
             result = result.and(stop_actions(
                 ui,
                 handle,
                 |ui| {
-                    if consent || (home && !ready) {
-                        workflow::home_action(ui, handle)
+                    if consent || (prepare && !ready) {
+                        workflow::prepare_action(ui, handle)
                     } else if ready {
                         workflow::primary(
                             ui,
@@ -342,7 +347,7 @@ fn show_setup(
         },
         |ui, height| {
             if consent {
-                workflow::show_home_consent(ui, height);
+                workflow::show_prepare_consent(ui, height);
                 return;
             }
             match setup {
@@ -350,8 +355,8 @@ fn show_setup(
                     for reason in reasons {
                         ui.label(&reason.summary);
                     }
-                    if home {
-                        workflow::show_home_consent(ui, 0.0);
+                    if prepare {
+                        workflow::show_prepare_consent(ui, 0.0);
                     }
                 }
                 SetupState::Ready { diagnostics } => {
@@ -392,6 +397,7 @@ fn screen_needs_polling(screen: Option<&MachineScreen>) -> bool {
             MachineScreen::Setup(SetupState::Ready { .. })
                 | MachineScreen::CapturePreview(_)
                 | MachineScreen::Homing
+                | MachineScreen::CalibratingVacuum
                 | MachineScreen::Idle
                 | MachineScreen::PageWidth(_)
                 | MachineScreen::Ready { .. }

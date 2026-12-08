@@ -1,4 +1,4 @@
-schema_version = 4
+schema_version = 5
 data_root = "scan-data"
 
 [boards]
@@ -44,8 +44,6 @@ camera_capture_ms = 5000
 stop_terminal_ms = 500
 
 [pickup]
-vacuum_working_drop_mbar = 0.5
-pickup_drop_mbar = 1.2
 confirmation_samples = 3
 
 [motion]
