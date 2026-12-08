@@ -1331,16 +1331,8 @@ fn drive_calibration(
                     }
                     inputs.push_back(calibration::Input::Board(command, reply));
                 }
-                calibration::Effect::Done(Ok(calibration)) => {
-                    log::info!("Vacuum calibration finished: {calibration:?}");
-                    state.calibration = Some(calibration);
-                    state.workflow = Workflow::Idle;
-                    return true;
-                }
-                calibration::Effect::Done(Err(reason)) => {
-                    state.workflow = Workflow::Setup {
-                        failure: Some(format!("Vacuum calibration failed: {reason}")),
-                    };
+                calibration::Effect::Done(result) => {
+                    state.calibration = state.workflow.calibration_finished(result);
                     return true;
                 }
             }

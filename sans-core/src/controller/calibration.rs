@@ -82,7 +82,7 @@ impl VacuumCalibration {
         };
         if calibration.unsealed_drop_mbar < MIN_UNSEALED_SIGMAS * calibration.sigma_mbar {
             return Err(format!(
-                "the Unsealed drop of {:.3} mbar is below 10σ (σ = {:.3} mbar)",
+                "the Unsealed drop of {:.3} mbar is below {MIN_UNSEALED_SIGMAS}σ (σ = {:.3} mbar)",
                 calibration.unsealed_drop_mbar, calibration.sigma_mbar
             ));
         }

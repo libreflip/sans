@@ -119,6 +119,27 @@ impl Workflow {
         *self = Self::Setup { failure };
         true
     }
+
+    /// End Machine preparation with the Vacuum calibration's outcome: Idle
+    /// with the calibration it returns, or Setup with the reason.
+    pub(super) fn calibration_finished(
+        &mut self,
+        result: Result<VacuumCalibration, String>,
+    ) -> Option<VacuumCalibration> {
+        match result {
+            Ok(calibration) => {
+                log::info!("Vacuum calibration finished: {calibration:?}");
+                *self = Self::Idle;
+                Some(calibration)
+            }
+            Err(reason) => {
+                *self = Self::Setup {
+                    failure: Some(format!("Vacuum calibration failed: {reason}")),
+                };
+                None
+            }
+        }
+    }
 }
 
 /// The in-memory Scan session and its current Capture cycle.
