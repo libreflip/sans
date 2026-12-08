@@ -22,10 +22,21 @@
 //! 5. Both Page records and the attempt record are saved. Only then does the
 //!    next Sequence pair begin, back at step 1.
 //!
-//! #27 makes no retries. A pickup failure cancels any running lift, switches
-//! the relays `ALL OFF`, logs the attempt and blocks the session. A failed
-//! board command or refused lift request latches Stop, since a Touchdown hold
-//! may still be pressing on the book.
+//! A pickup failure cancels any running lift, switches the relays `ALL OFF`,
+//! logs the attempt and blocks the session. A Camera failure during the hold
+//! lifts the suction box clear of the book first and blocks as Capture
+//! blocked; a failed save after the turn switches `ALL OFF` and blocks as
+//! Save blocked, keeping the canonical pair. A session blocks only once the
+//! lift operation completed or was cancelled and `ALL OFF` was acknowledged;
+//! a lift fault during that cleanup, a failed board command or a refused
+//! lift request latches Stop instead.
+//!
+//! Retry Capture runs the same attempt of the same Capture cycle again,
+//! since a Camera failure before a valid pair does not establish it. Retry Save
+//! switches the Turn blower back on, writes the same Page records to the
+//! same paths and goes on only once they and the attempt record are saved.
+//! Abort Book discards the uncommitted Capture cycle; with the relays
+//! confirmed off and a park position it parks and disarms first.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -34,7 +45,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 
 use super::persist::{AttemptRecord, AttemptResult, SaveRequest};
 use super::workflow::ScanSession;
-use super::{CaptureStatus, Relay};
+use super::{CaptureStatus, Relay, ScanBlock};
 use crate::camera::CapturePair;
 use crate::config::PickupProfile;
 use crate::lift::{LiftFault, LiftOutcome, LiftRequest, PageTurnLeg, VacuumEvidence};
@@ -70,6 +81,15 @@ pub(super) enum Input {
     /// A streamed pressure reading in millibar.
     Pressure(f32),
     Saved(Result<(), String>),
+    /// The operator asked for Retry Capture.
+    RetryCapture,
+    /// The operator asked for Retry Save.
+    RetrySave,
+    /// The operator asked for Abort Book. `park_mm` is where to park, given
+    /// only while Position trust is held.
+    Abort {
+        park_mm: Option<f32>,
+    },
     /// A deadline from [`ScanSession::next_wakeup`] may have passed.
     Tick,
 }
@@ -113,12 +133,33 @@ pub(super) enum Step {
         until: Instant,
     },
     Saving,
-    /// Waiting for a routine cancel and `ALL OFF` after a failure.
+    /// Waiting for a lift operation to finish and `ALL OFF` after a
+    /// failure, then blocking as `then`.
     CleaningUp {
         lift: bool,
         relays: bool,
+        then: ScanBlock,
     },
-    Blocked,
+    Blocked(ScanBlock),
+    /// Retry Save is switching the Turn blower back on.
+    RetryingSave,
+    /// Abort Book is parking the suction box.
+    Parking,
+    /// Abort Book is disarming the lift axis.
+    Disarming,
+    /// Abort Book ended the session.
+    Aborted,
+}
+
+/// How a failure leaves the lift axis before the session blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cleanup {
+    /// No lift operation is running.
+    None,
+    /// Routinely cancel the running page-turn leg or Touchdown.
+    Cancel,
+    /// Lift the suction box from the Touchdown hold to the classification anchor.
+    LiftAway,
 }
 
 /// The Capture-cycle state a [`ScanSession`] carries.
@@ -167,6 +208,17 @@ impl ScanSession {
         }
     }
 
+    /// Why the session is blocked, while its capture status is blocked.
+    pub(super) fn blocked(&self) -> Option<ScanBlock> {
+        if !matches!(self.capture, CaptureStatus::Blocked { .. }) {
+            return None;
+        }
+        Some(match self.cycle.step {
+            Step::Blocked(block) => block,
+            _ => ScanBlock::Other,
+        })
+    }
+
     /// The attempt a Stop ended before its record was saved. Its result is
     /// `stopped` unless a pickup outcome was already decided.
     pub(super) fn take_unlogged(&mut self) -> Option<SaveRequest> {
@@ -197,20 +249,21 @@ impl ScanSession {
                 self.cycle.step = Step::Pickup;
                 self.vacuum_on(&mut out);
             }
-            // Only Stop releases a Touchdown hold that no lift follows.
-            (Step::Capturing, Input::Captured(Err(error))) => {
-                self.capture = CaptureStatus::Blocked {
-                    reason: format!("Capture pair failed: {error}"),
-                };
-                self.stop(format!("Capture pair failed: {error}"), &mut out);
-            }
+            // The suction box leaves the book before the session blocks.
+            (Step::Capturing, Input::Captured(Err(error))) => self.fail(
+                AttemptResult::Failed,
+                format!("Capture pair failed: {error}"),
+                Cleanup::LiftAway,
+                ScanBlock::Capture,
+                &mut out,
+            ),
             (_, Input::Board(command, Err(error))) => {
                 self.stop(format!("{command:?} failed: {error}"), &mut out);
             }
             (_, Input::LiftRefused(reason)) => self.stop(reason, &mut out),
             (_, Input::LiftFinished(LiftOutcome::Fault(LiftFault::Stopped(_)))) => {
                 // Stop already latched; the controller ends the session.
-                self.cycle.step = Step::Blocked;
+                self.cycle.step = Step::Blocked(ScanBlock::Other);
             }
             (Step::Arming, Input::LiftFinished(LiftOutcome::Completed(_))) => {
                 self.vacuum_off_for_baseline(&mut out);
@@ -310,7 +363,8 @@ impl ScanSession {
             (Step::Classifying { until }, Input::Tick) if now >= until => self.fail(
                 AttemptResult::NoVerdict,
                 "no pressure verdict at the classification anchor".into(),
-                false,
+                Cleanup::None,
+                ScanBlock::Other,
                 &mut out,
             ),
             (Step::Saving, Input::Saved(Ok(()))) => {
@@ -320,22 +374,79 @@ impl ScanSession {
                 self.new_record();
                 self.vacuum_off_for_baseline(&mut out);
             }
+            // The page turned: the canonical pair stays for Retry Save.
             (Step::Saving, Input::Saved(Err(error))) => self.fail(
                 AttemptResult::Failed,
                 format!("cannot save the Page records: {error}"),
-                false,
+                Cleanup::None,
+                ScanBlock::Save,
                 &mut out,
             ),
-            (Step::CleaningUp { relays, .. }, Input::LiftFinished(outcome)) => {
-                if let LiftOutcome::Cancelled { position_mm } = outcome {
-                    self.cycle.record.stop_position_mm = Some(position_mm);
+            (Step::CleaningUp { relays, then, .. }, Input::LiftFinished(outcome)) => {
+                match outcome {
+                    LiftOutcome::Fault(fault) => {
+                        self.stop(format!("cleanup ended in {fault:?}"), &mut out);
+                    }
+                    LiftOutcome::Cancelled { position_mm } => {
+                        self.cycle.record.stop_position_mm = Some(position_mm);
+                        self.cleaned_up(false, relays, then, &mut out);
+                    }
+                    LiftOutcome::Completed(_) => self.cleaned_up(false, relays, then, &mut out),
                 }
-                self.cleaned_up(false, relays, &mut out);
             }
-            (Step::CleaningUp { lift, .. }, Input::Board(BoardCommand::AllOff, Ok(_))) => {
+            (Step::CleaningUp { lift, then, .. }, Input::Board(BoardCommand::AllOff, Ok(_))) => {
                 self.cycle.vacuum_off = true;
                 self.cycle.turn_blower_on = false;
-                self.cleaned_up(lift, true, &mut out);
+                self.cleaned_up(lift, true, then, &mut out);
+            }
+            // A Camera failure before a valid pair does not use up the attempt.
+            (Step::Blocked(ScanBlock::Capture), Input::RetryCapture) => {
+                self.capture = CaptureStatus::Ready;
+                self.new_record();
+                self.vacuum_off_for_baseline(&mut out);
+            }
+            (Step::Blocked(ScanBlock::Save), Input::RetrySave) => {
+                // The turned page needs the Turn blower again for the next Touchdown.
+                self.capture = CaptureStatus::Ready;
+                self.cycle.step = Step::RetryingSave;
+                out.push(turn_blower(true));
+            }
+            (
+                Step::RetryingSave,
+                Input::Board(BoardCommand::Relay(Relay::TurnBlower, true), Ok(_)),
+            ) => {
+                self.cycle.turn_blower_on = true;
+                self.cycle.record.result = AttemptResult::Turned;
+                self.cycle.record.detail = None;
+                self.cycle.step = Step::Saving;
+                out.push(save(SaveRequest {
+                    directory: self.directory.clone(),
+                    record: self.cycle.record.clone(),
+                    pages: self.canonical.clone(),
+                }));
+            }
+            (Step::Blocked(_) | Step::Starting, Input::Abort { park_mm }) => {
+                self.canonical = None;
+                let armed = step != Step::Starting;
+                let off = self.cycle.vacuum_off && !self.cycle.turn_blower_on;
+                match park_mm.filter(|_| armed && off) {
+                    Some(position_mm) => {
+                        self.cycle.step = Step::Parking;
+                        let request = LiftRequest::MoveTo { position_mm };
+                        out.push(Effect::Lift(request, self.cycle.vacuum()));
+                    }
+                    None => self.cycle.step = Step::Aborted,
+                }
+            }
+            (Step::Parking, Input::LiftFinished(LiftOutcome::Completed(_))) => {
+                self.cycle.step = Step::Disarming;
+                out.push(Effect::Lift(LiftRequest::Disarm, self.cycle.vacuum()));
+            }
+            (Step::Disarming, Input::LiftFinished(LiftOutcome::Completed(_))) => {
+                self.cycle.step = Step::Aborted;
+            }
+            (Step::Parking | Step::Disarming, Input::LiftFinished(outcome)) => {
+                self.stop(format!("Abort Book {step:?} ended: {outcome:?}"), &mut out);
             }
             (Step::Touchdown | Step::Leg(_) | Step::Arming, Input::LiftFinished(outcome)) => {
                 if let LiftOutcome::Cancelled { position_mm } = outcome {
@@ -345,7 +456,8 @@ impl ScanSession {
                 self.fail(
                     AttemptResult::Failed,
                     format!("{step:?} ended: {outcome:?}"),
-                    false,
+                    Cleanup::None,
+                    ScanBlock::Other,
                     &mut out,
                 );
             }
@@ -421,16 +533,23 @@ impl ScanSession {
             Verdict::NeverSealed => (AttemptResult::NeverSealed, "the page did not seal"),
             Verdict::SealLost => (AttemptResult::SealLost, "the page lost its seal"),
         };
-        self.fail(result, format!("pickup failed: {detail}"), true, out);
+        self.fail(
+            result,
+            format!("pickup failed: {detail}"),
+            Cleanup::Cancel,
+            ScanBlock::Other,
+            out,
+        );
     }
 
-    /// End the attempt: cancel the lift if `lift_running`, switch the relays
-    /// off, then log and block once both are done.
+    /// End the attempt: leave the lift axis as `cleanup` says, switch the
+    /// relays off, then log and block as `then` once both are confirmed.
     fn fail(
         &mut self,
         result: AttemptResult,
         detail: String,
-        lift_running: bool,
+        cleanup: Cleanup,
+        then: ScanBlock,
         out: &mut Vec<Effect>,
     ) {
         log::error!("Capture cycle failed: {detail}");
@@ -440,24 +559,36 @@ impl ScanSession {
         if let Step::Leg(leg) = self.cycle.step {
             record.failed_leg = Some(format!("{leg:?}"));
         }
-        let lift = lift_running && matches!(self.cycle.step, Step::Leg(_) | Step::Touchdown);
-        if lift {
-            out.push(Effect::CancelLift);
-        }
+        let lift = match cleanup {
+            Cleanup::Cancel if matches!(self.cycle.step, Step::Leg(_) | Step::Touchdown) => {
+                out.push(Effect::CancelLift);
+                true
+            }
+            Cleanup::LiftAway => {
+                let request = LiftRequest::PageTurnLeg {
+                    leg: PageTurnLeg::ToClassificationStart,
+                    page_width_mm: f32::from(self.page_width_mm),
+                };
+                out.push(Effect::Lift(request, self.cycle.vacuum()));
+                true
+            }
+            _ => false,
+        };
         self.cycle.classifier = None;
         self.cycle.step = Step::CleaningUp {
             lift,
             relays: false,
+            then,
         };
         out.push(Effect::Board(BoardCommand::AllOff));
     }
 
-    fn cleaned_up(&mut self, lift: bool, relays: bool, out: &mut Vec<Effect>) {
+    fn cleaned_up(&mut self, lift: bool, relays: bool, then: ScanBlock, out: &mut Vec<Effect>) {
         if lift || !relays {
-            self.cycle.step = Step::CleaningUp { lift, relays };
+            self.cycle.step = Step::CleaningUp { lift, relays, then };
             return;
         }
-        self.cycle.step = Step::Blocked;
+        self.cycle.step = Step::Blocked(then);
         let reason = self.cycle.record.detail.clone().unwrap_or_default();
         self.capture = CaptureStatus::Blocked { reason };
         if std::mem::take(&mut self.cycle.unlogged) {
@@ -478,7 +609,7 @@ impl ScanSession {
             None => reason.clone(),
         });
         self.cycle.classifier = None;
-        self.cycle.step = Step::Blocked;
+        self.cycle.step = Step::Blocked(ScanBlock::Other);
         out.push(Effect::Stop(reason));
     }
 }
@@ -842,26 +973,177 @@ mod tests {
         assert_eq!(driver.session.cycle.record.attempt, 1);
     }
 
-    #[test]
-    fn a_failed_capture_during_the_hold_stops() {
-        let mut driver = Driver::new();
+    /// From Begin to a failed Capture pair during the Touchdown hold.
+    fn fail_capture(driver: &mut Driver) {
         driver.feed(Input::Begin);
         driver.finish(LiftOutcome::Completed(None));
         driver.advance(BASELINE_WAIT);
         driver.finish(hold());
         driver.take_log();
-
         driver.feed(Input::Captured(Err("Right Camera timed out".into())));
+    }
+
+    #[test]
+    fn a_failed_capture_lifts_clear_confirms_all_off_and_blocks_as_capture_blocked() {
+        let mut driver = Driver::new();
+        driver.session.previous = Some(Arc::new(pair()));
+        fail_capture(&mut driver);
 
         assert_eq!(
             driver.take_log(),
-            ["Stop Capture pair failed: Right Camera timed out"],
-            "only Stop releases the hold"
+            ["ToClassificationStart ConfirmedOff", "ALL OFF"],
+            "the box leaves the book before the session blocks"
+        );
+        assert_eq!(
+            driver.session.blocked(),
+            None,
+            "not before the lift is done"
+        );
+        driver.finish(LiftOutcome::Completed(None));
+
+        assert_eq!(driver.take_log(), ["save Failed 0 pages=false"]);
+        assert_eq!(driver.session.blocked(), Some(ScanBlock::Capture));
+        assert_eq!(
+            driver.session.capture,
+            CaptureStatus::Blocked {
+                reason: "Capture pair failed: Right Camera timed out".into()
+            }
         );
         assert!(driver.session.canonical.is_none());
+        assert!(driver.session.previous.is_some(), "the last previews stay");
+    }
+
+    #[test]
+    fn a_lift_fault_while_lifting_clear_stops_instead_of_blocking() {
+        let mut driver = Driver::new();
+        fail_capture(&mut driver);
+        driver.take_log();
+        driver.finish(LiftOutcome::Fault(LiftFault::TimedOut));
+
+        let log = driver.take_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(
+            log[0].starts_with("Stop cleanup ended in TimedOut"),
+            "{log:?}"
+        );
+        assert_eq!(driver.session.blocked(), None);
         assert_eq!(
             driver.session.take_unlogged().unwrap().record.result,
-            AttemptResult::Stopped
+            AttemptResult::Failed
+        );
+    }
+
+    #[test]
+    fn retry_capture_reruns_the_same_attempt_of_the_same_capture_cycle() {
+        let mut driver = Driver::new();
+        fail_capture(&mut driver);
+        driver.finish(LiftOutcome::Completed(None));
+        driver.take_log();
+        // Only Capture blocked offers Retry Capture.
+        driver.feed(Input::RetrySave);
+        assert!(driver.take_log().is_empty());
+
+        driver.feed(Input::RetryCapture);
+        assert_eq!(driver.take_log(), ["Vacuum off"]);
+        assert_eq!(
+            (driver.session.left_sequence, driver.session.attempt),
+            (0, 1)
+        );
+        assert_eq!(driver.session.capture, CaptureStatus::Ready);
+        driver.advance(BASELINE_WAIT);
+        driver.finish(hold());
+        driver.feed(Input::Captured(Ok(Arc::new(pair()))));
+        assert!(driver.session.canonical.is_some());
+        assert_eq!(driver.session.cycle.record.attempt, 1);
+    }
+
+    #[test]
+    fn retry_save_switches_the_turn_blower_on_and_saves_the_same_pages_again() {
+        let mut driver = Driver::new();
+        driver.run_to_classification();
+        driver.turn();
+        driver.feed(Input::Saved(Err("disk full".into())));
+        assert_eq!(driver.session.blocked(), Some(ScanBlock::Save));
+        driver.take_log();
+
+        driver.feed(Input::RetrySave);
+        assert_eq!(
+            driver.take_log(),
+            ["TurnBlower on", "save Turned 0 pages=true"]
+        );
+        assert_eq!(driver.session.cycle.record.detail, None);
+        driver.feed(Input::Saved(Err("still full".into())));
+        assert_eq!(driver.take_log(), ["ALL OFF"]);
+        assert_eq!(driver.session.blocked(), Some(ScanBlock::Save));
+        assert_eq!(
+            driver.session.left_sequence, 0,
+            "never advanced by a failure"
+        );
+
+        driver.feed(Input::RetrySave);
+        driver.take_log();
+        driver.feed(Input::Saved(Ok(())));
+        assert_eq!(driver.session.left_sequence, 2);
+        assert!(driver.session.canonical.is_none());
+        assert!(driver.session.previous.is_some());
+        driver.advance(BASELINE_WAIT);
+        assert_eq!(
+            driver.take_log(),
+            ["Vacuum off", "PRESS?", "Touchdown Some(200.0) ConfirmedOff"],
+            "the next Touchdown cuts the Turn blower as after any turn"
+        );
+    }
+
+    #[test]
+    fn abort_book_parks_and_disarms_when_off_is_confirmed_and_a_park_is_given() {
+        let mut driver = Driver::new();
+        driver.run_to_classification();
+        driver.turn();
+        driver.feed(Input::Saved(Err("disk full".into())));
+        driver.take_log();
+
+        driver.feed(Input::Abort {
+            park_mm: Some(-5.0),
+        });
+        assert_eq!(driver.take_log(), ["MoveTo { position_mm: -5.0 }"]);
+        assert!(
+            driver.session.canonical.is_none(),
+            "the uncommitted pair is discarded"
+        );
+        driver.finish(LiftOutcome::Completed(None));
+        assert_eq!(driver.take_log(), ["Disarm"]);
+        driver.finish(LiftOutcome::Completed(None));
+        assert_eq!(driver.session.cycle.step, Step::Aborted);
+        assert_eq!(driver.session.left_sequence, 0);
+    }
+
+    #[test]
+    fn abort_book_without_a_park_ends_the_session_without_motion() {
+        let mut driver = Driver::new();
+        fail_capture(&mut driver);
+        driver.finish(LiftOutcome::Completed(None));
+        driver.take_log();
+
+        driver.feed(Input::Abort { park_mm: None });
+        assert!(driver.take_log().is_empty());
+        assert_eq!(driver.session.cycle.step, Step::Aborted);
+    }
+
+    #[test]
+    fn a_failed_park_stops() {
+        let mut driver = Driver::new();
+        fail_capture(&mut driver);
+        driver.finish(LiftOutcome::Completed(None));
+        driver.feed(Input::Abort {
+            park_mm: Some(-5.0),
+        });
+        driver.take_log();
+        driver.finish(LiftOutcome::Fault(LiftFault::TimedOut));
+
+        let log = driver.take_log();
+        assert!(
+            log[0].starts_with("Stop Abort Book Parking ended"),
+            "{log:?}"
         );
     }
 
@@ -1023,7 +1305,7 @@ mod tests {
             ["ALL OFF", "save Failed 0 pages=false"],
             "no cancel of an operation that already finished"
         );
-        assert_eq!(driver.session.cycle.step, Step::Blocked);
+        assert_eq!(driver.session.cycle.step, Step::Blocked(ScanBlock::Other));
         let record = &driver.session.cycle.record;
         assert_eq!(record.failed_leg.as_deref(), Some("ToWiggleStart"));
     }

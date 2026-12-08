@@ -148,6 +148,7 @@ fn latest_complete_pair(snapshot: &ControllerSnapshot) -> Option<&Arc<CapturePai
         | MachineScreen::Idle
         | MachineScreen::PageWidth(_)
         | MachineScreen::Ready { .. }
+        | MachineScreen::BookAborted { .. }
         | MachineScreen::Exited => None,
     }
 }
@@ -349,6 +350,11 @@ fn show_controller(
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+        Some(MachineScreen::BookAborted { directory }) => {
+            if workflow::show_book_aborted(ui, handle, stop, directory, exit).is_err() {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
     }
 }
 
@@ -382,6 +388,7 @@ fn screen_needs_polling(screen: Option<&MachineScreen>) -> bool {
                 | MachineScreen::PageWidth(_)
                 | MachineScreen::Ready { .. }
                 | MachineScreen::Scanning(_)
+                | MachineScreen::BookAborted { .. }
         )
     )
 }

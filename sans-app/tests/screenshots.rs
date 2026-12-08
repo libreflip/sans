@@ -63,6 +63,12 @@ fn write_headless_fixture_renders() {
     session.tap_label("Start");
     session.wait_for_label("Left Full-page preview");
     shoot(&mut session, "scanning");
+    // The fixture Monospace streams no pressure, so pickup gets no verdict.
+    session.wait_for_label("Scan blocked");
+    shoot(&mut session, "scan-blocked");
+    session.tap_label("Abort Book");
+    session.wait_for_label("Book aborted");
+    shoot(&mut session, "book-aborted");
 
     // A latched Stop. The fixture Machine has no Monospace, so it is Unconfirmed.
     let renderer = renderer("headless fixture renders")
