@@ -84,6 +84,10 @@ _Avoid_: Pickup threshold, vacuum pressure
 The minimum Pressure drop showing that a page is sealed to the suction box, above the Vacuum-working threshold.
 _Avoid_: Vacuum-working threshold, absolute pressure threshold
 
+**Seal-lost threshold**:
+The Pressure drop below which an acquired page has lost its seal, halfway between the Unsealed drop and the attempt's Sealed drop.
+_Avoid_: Release threshold, pickup threshold
+
 **Lift percentage**:
 A vertical displacement from the current Touchdown position expressed as a percentage of the scan session's page width.
 _Avoid_: Absolute Z percentage, fixed lift height
