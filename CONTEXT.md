@@ -108,6 +108,10 @@ _Avoid_: Stop, Finish Book
 A non-Stop pause after three confirmed pickup failures in which automatic scanning waits for the operator to try again, turn the page manually, or Finish Book.
 _Avoid_: Stopped state, Stop job
 
+**Lift axis**:
+The one motorised axis that raises and lowers the suction box, driven by the ODrive Mini. Home is 0 and downward travel is negative.
+_Avoid_: Z axis, lift motor
+
 **Position trust**:
 Whether the suction box's position can be used for absolute motion, based on fresh telemetry from the verified current connection reporting ODrive's Home reference and ready, error-free encoder feedback. Stop and Disarm do not erase that reference. Home is needed when the board cannot provide a valid homed reference; Machine preparation homes regardless.
 _Avoid_: Homed flag, homed boolean
