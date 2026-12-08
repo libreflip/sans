@@ -549,7 +549,7 @@ fn a_failed_capture_lifts_clear_blocks_and_retry_capture_keeps_the_sequence_pair
 
     started.send(ControllerIntent::RetryCapture);
     let again = started.until(|snapshot| {
-        scanning(snapshot).is_some_and(|view| view.attempt == 2 && view.blocked.is_some())
+        scanning(snapshot).is_some_and(|view| view.blocked == Some(ScanBlock::Other))
     });
     let view = scanning(&again).unwrap();
     assert_eq!(view.blocked, Some(ScanBlock::Other), "now a vacuum fault");
@@ -562,7 +562,8 @@ fn a_failed_capture_lifts_clear_blocks_and_retry_capture_keeps_the_sequence_pair
     );
     assert_eq!(
         (log[1]["result"].as_str(), log[1]["attempt"].as_u64()),
-        (Some("vacuum_fault"), Some(2))
+        (Some("vacuum_fault"), Some(1)),
+        "a Camera failure does not use up attempt 1"
     );
     let light_ons = commands(&started)
         .iter()

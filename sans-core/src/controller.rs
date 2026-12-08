@@ -26,12 +26,10 @@ mod machine;
 mod persist;
 mod workflow;
 
-use cycle::{BoardCommand, Effect, Input};
+use cycle::{BoardCommand, Effect, Input, Step};
 use machine::{setup_state, spawn_machine, MachineRequest};
 use persist::SaveRequest;
 use workflow::{create_session_directory, ScanSession, Workflow};
-
-use cycle::Step;
 
 /// Telemetry-only snapshot changes publish at most four times a second.
 const TELEMETRY_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
@@ -918,7 +916,7 @@ fn spawn_controller<Factory: MachineFactory>(
                                     &profile.profile().pickup,
                                 );
                                 // The light and the pressure stream run for the whole session.
-                                let lit = light_session(&mut board, &mut state.light_lit);
+                                let lit = light_and_stream(&mut board, &mut state.light_lit);
                                 if let Err(error) = &lit {
                                     log::error!("Scan session start failed: {error}");
                                     session.capture = CaptureStatus::Blocked {
@@ -962,7 +960,7 @@ fn spawn_controller<Factory: MachineFactory>(
                             continue;
                         }
                         // The block switched the light and the pressure stream off.
-                        match light_session(&mut board, &mut state.light_lit) {
+                        match light_and_stream(&mut board, &mut state.light_lit) {
                             Err(reason) => {
                                 log::error!("{intent:?} failed: {reason}");
                                 session.capture = CaptureStatus::Blocked { reason };
@@ -1527,7 +1525,10 @@ impl ScanReadiness {
 }
 
 /// Switch the capture light and the pressure stream on for a Scan session.
-fn light_session(board: &mut Option<Box<dyn MachineBoard>>, lit: &mut bool) -> Result<(), String> {
+fn light_and_stream(
+    board: &mut Option<Box<dyn MachineBoard>>,
+    lit: &mut bool,
+) -> Result<(), String> {
     let Some(board) = board.as_mut() else {
         return Err("no Monospace connection".into());
     };

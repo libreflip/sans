@@ -31,7 +31,8 @@
 //! a lift fault during that cleanup, a failed board command or a refused
 //! lift request latches Stop instead.
 //!
-//! Retry Capture starts a new attempt of the same Capture cycle. Retry Save
+//! Retry Capture runs the same attempt of the same Capture cycle again,
+//! since a Camera failure before a valid pair does not establish it. Retry Save
 //! switches the Turn blower back on, writes the same Page records to the
 //! same paths and goes on only once they and the attempt record are saved.
 //! Abort Book discards the uncommitted Capture cycle; with the relays
@@ -398,8 +399,8 @@ impl ScanSession {
                 self.cycle.turn_blower_on = false;
                 self.cleaned_up(lift, true, then, &mut out);
             }
+            // A Camera failure before a valid pair does not use up the attempt.
             (Step::Blocked(ScanBlock::Capture), Input::RetryCapture) => {
-                self.attempt += 1;
                 self.capture = CaptureStatus::Ready;
                 self.new_record();
                 self.vacuum_off_for_baseline(&mut out);
@@ -1032,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_capture_starts_a_new_attempt_of_the_same_capture_cycle() {
+    fn retry_capture_reruns_the_same_attempt_of_the_same_capture_cycle() {
         let mut driver = Driver::new();
         fail_capture(&mut driver);
         driver.finish(LiftOutcome::Completed(None));
@@ -1045,14 +1046,14 @@ mod tests {
         assert_eq!(driver.take_log(), ["Vacuum off"]);
         assert_eq!(
             (driver.session.left_sequence, driver.session.attempt),
-            (0, 2)
+            (0, 1)
         );
         assert_eq!(driver.session.capture, CaptureStatus::Ready);
         driver.advance(BASELINE_WAIT);
         driver.finish(hold());
         driver.feed(Input::Captured(Ok(Arc::new(pair()))));
         assert!(driver.session.canonical.is_some());
-        assert_eq!(driver.session.cycle.record.attempt, 2);
+        assert_eq!(driver.session.cycle.record.attempt, 1);
     }
 
     #[test]
