@@ -166,6 +166,7 @@ fn latest_complete_pair(snapshot: &ControllerSnapshot) -> Option<&Arc<CapturePai
         | MachineScreen::Idle
         | MachineScreen::PageWidth(_)
         | MachineScreen::Ready { .. }
+        | MachineScreen::BookAborted { .. }
         | MachineScreen::Exited => None,
     }
 }
@@ -267,6 +268,9 @@ fn show_controller(
             Some(MachineScreen::Scanning(view)) => {
                 let pressure = snapshot.and_then(|snapshot| snapshot.pressure_mbar);
                 workflow::show_scanning(ui, handle, view, pressure, finder, exit)
+            }
+            Some(MachineScreen::BookAborted { directory }) => {
+                workflow::show_book_aborted(ui, handle, directory, exit)
             }
         }
     };
@@ -392,6 +396,7 @@ fn screen_needs_polling(screen: Option<&MachineScreen>) -> bool {
                 | MachineScreen::PageWidth(_)
                 | MachineScreen::Ready { .. }
                 | MachineScreen::Scanning(_)
+                | MachineScreen::BookAborted { .. }
         )
     )
 }

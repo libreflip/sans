@@ -225,6 +225,33 @@ mod tests {
     }
 
     #[test]
+    fn retrying_a_failed_save_rewrites_the_same_paths_at_every_failure_point() {
+        for blocked in ["0000.jpg", "0001.jpg", ATTEMPT_LOG] {
+            let dir = tempfile::tempdir().unwrap();
+            // A directory at a final path makes that write fail.
+            let block = dir.path().join(blocked);
+            std::fs::create_dir(&block).unwrap();
+            let request = request(dir.path(), 0, true);
+
+            assert!(save(&request).is_err(), "{blocked}");
+            std::fs::remove_dir(&block).unwrap();
+            save(&request).unwrap();
+
+            let mut names: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["0000.jpg", "0001.jpg", ATTEMPT_LOG], "{blocked}");
+            let log = std::fs::read_to_string(dir.path().join(ATTEMPT_LOG)).unwrap();
+            let last: serde_json::Value =
+                serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!(last["result"], "turned", "{blocked}");
+            assert_eq!(last["left_sequence"], 0, "{blocked}");
+        }
+    }
+
+    #[test]
     fn a_failed_page_write_fails_the_save_but_still_logs_the_attempt() {
         let dir = tempfile::tempdir().unwrap();
         // A directory at the Right page's final path makes its write fail.

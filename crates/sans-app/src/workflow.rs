@@ -1,11 +1,14 @@
-//! Operator workflow from Home consent through the running Scan session.
-//! The controller owns transitions and validates the page width.
+//! Operator workflow from Home consent through the running Scan session
+//! and Book aborted. The controller owns transitions and validates the page
+//! width.
 
+use std::path::Path;
 use std::time::Duration;
 
 use eframe::egui;
 use sans_core::{
-    CaptureStatus, ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanView,
+    CaptureStatus, ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanBlock,
+    ScanView,
 };
 
 use crate::preview::{self, Viewfinder};
@@ -344,7 +347,17 @@ pub(crate) fn show_scanning(
     let mut header = match &view.capture.status {
         CaptureStatus::Capturing => Header::new("Capturing", Icon::Scan),
         CaptureStatus::Ready => Header::new("Scanning", Icon::Scan),
-        CaptureStatus::Blocked { .. } => Header::warning("Scan blocked"),
+        CaptureStatus::Blocked { .. } => Header::warning(match view.blocked {
+            Some(ScanBlock::Capture) => "Capture blocked",
+            Some(ScanBlock::Save) => "Save blocked",
+            _ => "Scan blocked",
+        }),
+    };
+    let blocked = matches!(view.capture.status, CaptureStatus::Blocked { .. });
+    let retry = match view.blocked.filter(|_| blocked) {
+        Some(ScanBlock::Capture) => Some(("Retry Capture", ControllerIntent::RetryCapture)),
+        Some(ScanBlock::Save) => Some(("Retry Save", ControllerIntent::RetrySave)),
+        _ => None,
     };
     let cycle = |ui: &egui::Ui, at, color| cycle_count(ui, at, color, view.capture_cycle);
     header.trailing = if view.capture.preview_warning.is_some() {
@@ -361,12 +374,18 @@ pub(crate) fn show_scanning(
     screen::show(
         ui,
         header,
-        1,
+        if blocked { 2 } else { 1 },
         |ui| {
-            result = stop_actions(
+            if blocked && screen::button(ui, "Abort Book", None, Key::Normal).clicked() {
+                result = send(ui, handle, ControllerIntent::AbortBook);
+            }
+            result = result.and(stop_actions(
                 ui,
                 handle,
                 |ui| {
+                    if let Some((label, intent)) = retry {
+                        return primary(ui, handle, label, None, intent);
+                    }
                     toggle = if session {
                         screen::button(ui, "Back", Some(Icon::Back), Key::Primary)
                     } else {
@@ -376,10 +395,34 @@ pub(crate) fn show_scanning(
                     Ok(())
                 },
                 exit,
-            );
+            ));
         },
         |ui, height| {
             preview::warnings(ui, &view.capture);
+            match view.blocked.filter(|_| blocked) {
+                Some(ScanBlock::Capture) => screen::instruction(
+                    ui,
+                    "The suction box lifted clear and the airflow is off. \
+                     Check the Cameras, then press Retry Capture, or Abort Book.",
+                ),
+                Some(ScanBlock::Save) => {
+                    ui.colored_label(
+                        screen::WARNING,
+                        "The page has already turned. Do not turn it back and do not \
+                         close Sans: these pages are only in memory until Retry Save \
+                         succeeds.",
+                    );
+                    screen::instruction(
+                        ui,
+                        "Free up or fix the storage, then press Retry Save. \
+                         Abort Book discards these pages.",
+                    );
+                }
+                Some(ScanBlock::Other) => {
+                    screen::instruction(ui, "Press Abort Book to end this Scan session.")
+                }
+                None => {}
+            }
             if session {
                 screen::headline(ui, "Scan session");
                 screen::reading(ui, "Capture cycle", view.capture_cycle.to_string());
@@ -407,5 +450,46 @@ pub(crate) fn show_scanning(
     if toggle {
         finder.session = !session;
     }
+    result
+}
+
+pub(crate) fn show_book_aborted(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+    directory: &Path,
+    exit: impl FnOnce(&mut egui::Ui),
+) -> Result<(), ControllerClosed> {
+    let mut result = Ok(());
+    screen::show(
+        ui,
+        Header::warning("Book aborted"),
+        1,
+        |ui| {
+            result = stop_actions(
+                ui,
+                handle,
+                |ui| {
+                    primary(
+                        ui,
+                        handle,
+                        "New Book",
+                        Some(Icon::Book),
+                        ControllerIntent::NewBook,
+                    )
+                },
+                exit,
+            );
+        },
+        |ui, _| {
+            screen::headline(ui, "This book is incomplete.");
+            screen::instruction(ui, "The Capture cycle in progress was discarded.");
+            ui.label("Pages saved before the abort are in");
+            ui.monospace(directory.display().to_string());
+            screen::instruction(
+                ui,
+                "Press New Book or the green button to scan another book.",
+            );
+        },
+    );
     result
 }
