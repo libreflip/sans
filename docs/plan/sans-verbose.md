@@ -92,7 +92,7 @@ code against any of the facts below — they're accurate as of the cited
 reviews/decisions, not guaranteed current.
 
 - **Reuse and extend, already real:**
-  - **`sans-core::hardware::HwClient`** (`crates/sans-core/src/hardware/mod.rs`)
+  - **`sans_monospace::MonospaceClient`** (`crates/sans-monospace/src/lib.rs`)
     — §1.2's Arduino client. As of 2026-08-02
     (`architecture.md` AD-007, merged `sans` PR #6, commit `beab768`)
     this already implements the granular protocol described in §1.2
@@ -101,7 +101,7 @@ reviews/decisions, not guaranteed current.
     `PRESS START` streaming reached ~49Hz on real hardware (oversampling
     2, target was ≥5Hz), relay-to-actuator mapping verified by ijon.
     Extend/verify this client — don't rewrite it from scratch.
-  - **`crates/sans-core/src/bin/hw_diag.rs`** — an existing interactive
+  - **`crates/sans-diag/src/bin/hw_diag.rs`** — an existing interactive
     diagnostic CLI built on `HwClient` (`press`, `press-stream` with
     optional CSV logging, `vacuum`/`fan`/`blower`/`light on|off`,
     `all-off` subcommands, `monospace.md` §9.1). Not part of this
@@ -137,12 +137,12 @@ reviews/decisions, not guaranteed current.
     solved, not copied as code.
 - **Greenfield, no existing code:** the FOC-board client (§1.1) — the
   board and its G-code protocol (`ligature.md`) didn't exist before P1
-  (2026-07-04); build it fresh. Following `sans-core::hardware`'s
+  (2026-07-04); build it fresh. Following `sans-monospace`'s
   established pattern (open serial port, dedicated thread, channel-based
   command/response) keeps it consistent with the Arduino client above —
   not a hard requirement, just the local convention.
 - **Not present and not part of this application:** there is currently no
-  **`crates/sans-core/src/bin/foc_diag.rs`** in this checkout. If a separate
+  **`crates/sans-diag/src/bin/foc_diag.rs`** in this checkout. If a separate
   diagnostic binary for `ligature` bring-up/commissioning is added later,
   it follows the `hw_diag`/`camcal` same-crate convention but remains
   outside the touchscreen application and the Sans MVPrototype scope.
@@ -182,7 +182,7 @@ diesen optionalen Anreicherungs-Flow, nicht für den Kern-Scan-Prozess
 ### 1.1 FOC-board client
 
 **Greenfield — no existing RPi-side code for this board (see "Existing
-codebase" above); follow `sans-core::hardware`'s serial-thread-channel
+codebase" above); follow `sans-monospace`'s serial-thread-channel
 pattern for consistency, not as a hard requirement.**
 
 **Substantially rewritten (`architecture.md` AD-011, 2026-08-16) to
@@ -327,7 +327,7 @@ but its current `open()` waits for boot without sending `ALL OFF`; after
 every open or reconnect, Sans must successfully establish that safe state
 before accepting any other board command. **Corrected 2026-08-02** to
 match the actual merged implementation (`sans` repo,
-`crates/sans-core/src/hardware/mod.rs`,
+`crates/sans-monospace/src/lib.rs`,
 `HwClient`) — an earlier version of this section described a
 speculative API (paired `x_on()`/`x_off()` functions, `light_auto()`,
 a stream call returning a `PressureStream` object) that was never

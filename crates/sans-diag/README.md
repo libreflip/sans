@@ -1,8 +1,10 @@
-# `sans-core`
+# `sans-diag`
 
-Core library for the Libreflip stack, plus small standalone diagnostic
-binaries (`src/bin/`) that don't belong in the main `sans-server`/
-`sans-worker` runtime.
+Standalone diagnostic binaries for supervised hardware work: `hw_diag` for
+the Monospace board, `lift_diag` for the lift axis (see the
+[lift commissioning guide](../../docs/lift-commissioning.md)) and the Linux
+V4L2 `camcal`. Run them only while the `sans` application is stopped; they
+open devices directly.
 
 ## `hw_diag` — testing the `monospace` board
 
@@ -47,7 +49,7 @@ independent of any Rust code.
 ```sh
 cd ~/dev/sans
 git checkout feature/hw-diag   # or master, once merged
-cargo build --release -p sans-core --bin hw_diag
+cargo build --release -p sans-diag --bin hw_diag
 ```
 
 ### 2. Run it
@@ -135,7 +137,7 @@ presses).
 
 ### Test results
 
-[`test-results/vacuum-pressure-drop-test-results.md`](test-results/vacuum-pressure-drop-test-results.md)
+[`crates/sans-core/test-results/vacuum-pressure-drop-test-results.md`](../sans-core/test-results/vacuum-pressure-drop-test-results.md)
 has real measurements gathered this way: a validated 3-state pressure model
 (pump off / pump on with nothing sealed / pump on with a page sealed)
 confirmed across three separate test runs, including a real multi-attempt

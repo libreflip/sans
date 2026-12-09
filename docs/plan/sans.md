@@ -68,11 +68,11 @@ against any of this — accurate as of the cited decisions, not
 guaranteed current.
 
 - **Reuse and extend, already real and hardware-tested:**
-  - `sans-core::hardware::HwClient` (`crates/sans-core/src/hardware/mod.rs`) —
+  - `sans_monospace::MonospaceClient` (`crates/sans-monospace/src/lib.rs`) —
     §2's Arduino client. Already implements the granular protocol
     described there and is hardware-tested (~49Hz `PRESS START`,
     `architecture.md` AD-007). **Extend/verify this, don't rewrite it.**
-  - `crates/sans-core/src/bin/hw_diag.rs` — existing diagnostic CLI built on
+  - `crates/sans-diag/src/bin/hw_diag.rs` — existing diagnostic CLI built on
     `HwClient`. Not part of §8's screens; a reference and a manual-test
     tool, not something the UI calls into.
   - `sans-core::config` — existing serde/TOML configuration boundary,
@@ -95,7 +95,7 @@ guaranteed current.
   serial-thread-channel pattern keeps it consistent, not a hard
   requirement.
 - **Not present and not part of this application:** there is currently no
-  `crates/sans-core/src/bin/foc_diag.rs` in this checkout. If a separate
+  `crates/sans-diag/src/bin/foc_diag.rs` in this checkout. If a separate
   `ligature` bring-up/commissioning binary is added later, it follows the
   `hw_diag`/`camcal` same-crate convention but remains outside §8 and
   outside the Sans MVPrototype application.
@@ -168,7 +168,7 @@ switched off first. Enforced by caller discipline, not the board.
 
 Rust client speaking the line protocol (`../monospace.md`) over a
 second, independent USB-serial connection. **Already implemented and
-hardware-tested as `HwClient` (`crates/sans-core/src/hardware/mod.rs`) — see
+hardware-tested as `HwClient` (`crates/sans-monospace/src/lib.rs`) — see
 §0.** Its command surface is the starting point; extend/verify it rather
 than rewriting it from scratch. The current `HwClient::open()` waits for
 the board to boot but does not send `ALL OFF`: after every open or
