@@ -13,12 +13,12 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use sans_core::{
-    prepare_machine_profile, LiftDirection, LiftEvent, LiftFault, LiftOperations, LiftOutcome,
-    LiftRejection, LiftRequest, LinkCommand, LinkConfig, LinkEngine, LinkEvent, OperationId,
-    PageTurnLeg, Priority, StopCause, StopControl, StopEvidence, StopVerdict, Ticket,
-    TouchdownHold, VacuumEvidence,
+    link_settings, prepare_machine_profile, LiftDirection, LiftEvent, LiftFault, LiftOperations,
+    LiftOutcome, LiftRejection, LiftRequest, OperationId, PageTurnLeg, StopCause, StopControl,
+    StopEvidence, StopVerdict, TouchdownHold, VacuumEvidence,
 };
-use support::fake_fibre::*;
+use sans_odrive::fake_fibre::*;
+use sans_odrive::{LinkCommand, LinkConfig, LinkEngine, LinkEvent, Priority, Ticket};
 
 use LiftRequest::{Arm, Home, MoveTo, PageTurnLeg as Leg, Touchdown};
 use VacuumEvidence::{ConfirmedOff as Off, NotConfirmedOff as Unknown};
@@ -111,7 +111,7 @@ impl Rig {
             LiftDirection::Reversed => -1.0,
         };
         let mut rig = Self {
-            engine: LinkEngine::new(LinkConfig::from_profile(profile).unwrap(), 0x1234),
+            engine: LinkEngine::new(LinkConfig::new(link_settings(profile)).unwrap(), 0x1234),
             board: FakeFibre::compatible(),
             ops: LiftOperations::new(profile),
             control: StopControl::new(profile),
@@ -195,7 +195,7 @@ impl Rig {
         port(&mut self.engine, &mut self.tickets, self.now)(command, priority).unwrap()
     }
 
-    fn link_results(&mut self, ticket: Ticket) -> Vec<sans_core::CommandResult> {
+    fn link_results(&mut self, ticket: Ticket) -> Vec<sans_odrive::CommandResult> {
         let mut results = Vec::new();
         while let Some(event) = self.engine.take_event() {
             if let LinkEvent::CommandResult {
@@ -527,7 +527,7 @@ fn stale_and_redelivered_results_and_samples_change_nothing() {
         ticket,
         epoch,
         command: LinkCommand::Arm,
-        result: sans_core::CommandResult::Rejected {
+        result: sans_odrive::CommandResult::Rejected {
             reason: "stale".into(),
         },
     };
@@ -2400,7 +2400,7 @@ fn native_homed_trust_expires_without_fresh_samples_and_needs_a_verified_link() 
         })
         .unwrap();
     let mut status = rig.engine.status();
-    status.phase = sans_core::LinkPhase::Faulted;
+    status.phase = sans_odrive::LinkPhase::Faulted;
     rig.feed(LinkEvent::Status(status));
     rig.feed(LinkEvent::Telemetry(sample));
     assert!(!rig.ops.status(rig.now).position_trusted);
@@ -2496,10 +2496,10 @@ fn link_fault_retires_a_press_between_stages_without_waiting_for_reconnect() {
         rig.engine.receive(rig.now, &reply);
     }
     rig.settle_link_only();
-    assert_eq!(rig.engine.status().phase, sans_core::LinkPhase::Faulted);
+    assert_eq!(rig.engine.status().phase, sans_odrive::LinkPhase::Faulted);
     assert_eq!(
         rig.link_results(ticket),
-        vec![sans_core::CommandResult::Retired { transmitted: true }]
+        vec![sans_odrive::CommandResult::Retired { transmitted: true }]
     );
 }
 
@@ -2550,17 +2550,17 @@ fn malformed_urgent_press_reply_finishes_once_and_still_allows_disarm() {
     reply.push(0); // A write acknowledgement must have no payload.
     rig.engine.receive(rig.now, &reply);
     rig.settle_link_only();
-    assert_eq!(rig.engine.status().phase, sans_core::LinkPhase::Faulted);
+    assert_eq!(rig.engine.status().phase, sans_odrive::LinkPhase::Faulted);
     let results = rig.link_results(ticket);
     assert!(matches!(
         results.as_slice(),
-        [sans_core::CommandResult::OutcomeUnknown { .. }]
+        [sans_odrive::CommandResult::OutcomeUnknown { .. }]
     ));
     let stop = rig.submit_link_only(LinkCommand::Disarm, Priority::Urgent);
     rig.settle_link_only();
     assert_eq!(
         rig.link_results(stop),
-        vec![sans_core::CommandResult::Completed]
+        vec![sans_odrive::CommandResult::Completed]
     );
     assert_eq!(rig.board.requested_states().last(), Some(&1));
 }

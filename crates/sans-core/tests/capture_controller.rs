@@ -53,8 +53,8 @@ impl ControllerMachine for FixtureMachine {
 impl MachineFactory for FixtureFactory {
     type Machine = FixtureMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn sans_core::FibreOpener> {
-        Box::new(support::fake_fibre::FakeOpener::absent())
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::fake_fibre::FakeOpener::absent())
     }
 
     fn open(

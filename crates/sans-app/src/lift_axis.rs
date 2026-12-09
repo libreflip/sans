@@ -5,9 +5,9 @@
 
 use eframe::egui;
 use sans_core::{
-    AxisState, ControllerClosed, ControllerHandle, ControllerIntent, LiftAxisStatus, LinkPhase,
-    ScanReadiness,
+    ControllerClosed, ControllerHandle, ControllerIntent, LiftAxisStatus, ScanReadiness,
 };
+use sans_odrive::{AxisState, LinkPhase};
 
 use crate::screen;
 

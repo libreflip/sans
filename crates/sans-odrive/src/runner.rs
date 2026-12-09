@@ -16,9 +16,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::config::LinkConfig;
 use super::engine::{
-    LinkCommand, LinkConfig, LinkEngine, LinkEvent, LinkPhase, Priority, TelemetrySample, Ticket,
-    Transmit,
+    LinkCommand, LinkEngine, LinkEvent, LinkPhase, Priority, TelemetrySample, Ticket, Transmit,
 };
 use super::transport::{FibreConnection, FibreOpener, OpenRequest, PacketReader, PacketWriter};
 
@@ -81,7 +81,7 @@ impl LinkHandle {
     }
 
     /// The latest current-epoch sample, or `None` if it is older than the
-    /// profile allows.
+    /// configuration allows.
     pub fn fresh_sample(&self, now: Instant) -> Option<TelemetrySample> {
         let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.ended {

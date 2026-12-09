@@ -4,9 +4,10 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use sans_core::{
-    LiftEvent, LiftOperations, LiftRequest, LiftStatus, LinkEvent, LinkPort, MachineProfile,
-    OperationId, Relays, StopCause, StopControl, StopStatus, TelemetrySample, VacuumEvidence,
+    LiftEvent, LiftOperations, LiftRequest, LiftStatus, LinkPort, MachineProfile, OperationId,
+    Relays, StopCause, StopControl, StopStatus, VacuumEvidence,
 };
+use sans_odrive::{LinkEvent, TelemetrySample};
 
 pub(super) const HELP: &str = "home | arm | disarm | move <absolute-mm> | touchdown <amps> [mm/s] | lift <absolute-mm> | cancel | stop | clear-fault | status | quit";
 

@@ -66,8 +66,8 @@ pub fn capture_configured_camera(
 impl MachineFactory for V4lCameraMachineFactory {
     type Machine = CapturePairMachine;
 
-    fn odrive_opener(&mut self) -> Box<dyn crate::FibreOpener> {
-        Box::new(crate::UsbFibreOpener)
+    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
+        Box::new(sans_odrive::UsbFibreOpener)
     }
 
     fn open(

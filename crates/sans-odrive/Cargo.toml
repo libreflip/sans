@@ -1,0 +1,18 @@
+[package]
+name = "sans-odrive"
+description = "MKS ODrive Mini lift-axis link over legacy native Fibre USB"
+edition = "2021"
+version = "0.1.0"
+
+[features]
+# The fake Fibre board, for tests in this and other crates.
+test-support = []
+
+[dependencies]
+log = "0.4"
+nusb = "0.2.9"
+serde_json = "1.0"
+thiserror = "2"
+
+[dev-dependencies]
+sans-odrive = { path = ".", features = ["test-support"] }

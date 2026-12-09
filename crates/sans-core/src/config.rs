@@ -612,7 +612,7 @@ fn validate_profile(profile: &MachineProfile) -> Vec<String> {
 }
 
 /// Every structural problem in an ODrive section, each named by its profile path.
-pub(crate) fn odrive_profile_problems(odrive: &OdriveProfile) -> Vec<String> {
+fn odrive_profile_problems(odrive: &OdriveProfile) -> Vec<String> {
     let mut problems = Vec::new();
     let serial = &odrive.usb_serial;
     if serial.is_empty() || serial.len() > 16 || !serial.bytes().all(|b| b.is_ascii_hexdigit()) {

@@ -4,50 +4,45 @@
 //! no sleeps and no clock fake. These results are fake-backed host behaviour
 //! against upstream semantics, not hardware acceptance.
 
-mod support;
-
-use std::fs;
 use std::time::{Duration, Instant};
 
-use sans_core::{
-    prepare_machine_profile, CommandResult, LinkCommand, LinkConfig, LinkEngine, LinkEvent,
-    LinkPhase, Priority, Ticket,
+use sans_odrive::fake_fibre::*;
+use sans_odrive::{
+    AxisDirection, AxisGeometry, CommandResult, LinkCommand, LinkConfig, LinkEngine, LinkEvent,
+    LinkPhase, LinkSettings, Priority, Ticket,
 };
-use support::fake_fibre::*;
 
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
-const LIFT_AXIS: &str = r#"
-[odrive.lift_axis]
-direction = "normal"
-mm_per_turn = 8.0
-travel_minimum_mm = -300.0
-travel_maximum_mm = 0.0
-position_tolerance_mm = 0.5
-stationary_velocity_mm_s = 0.2
-move_timeout_ms = 2000
-home_timeout_ms = 3000
-cancel_timeout_ms = 1000
-touchdown_grace_ms = 100
-touchdown_dwell_ms = 100
-touchdown_no_progress_mm = 1.0
-touchdown_saturation_percent = 90.0
-touchdown_hold_depth_mm = 2.0
-"#;
+/// The commissioned geometry the fake board's tests assume.
+fn geometry() -> AxisGeometry {
+    AxisGeometry {
+        direction: AxisDirection::Normal,
+        mm_per_turn: 8.0,
+        travel_minimum_mm: -300.0,
+        travel_maximum_mm: 0.0,
+        stationary_velocity_mm_s: 0.2,
+    }
+}
 
-fn config_from(profile: &str) -> LinkConfig {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("sans.toml");
-    fs::write(&path, profile).unwrap();
-    let prepared = prepare_machine_profile(Some(&path)).unwrap();
-    LinkConfig::from_profile(prepared.profile()).unwrap()
+fn config_with(geometry: Option<AxisGeometry>) -> LinkConfig {
+    LinkConfig::new(LinkSettings {
+        usb_serial: "316536713335".into(),
+        axis: 0,
+        poll_interval: Duration::from_millis(20),
+        telemetry_max_age: Duration::from_millis(100),
+        request_deadline: Duration::from_millis(100),
+        urgent_deadline: Duration::from_millis(50),
+        gate_deadline: Duration::from_millis(5000),
+        geometry,
+    })
+    .unwrap()
 }
 
 fn uncommissioned() -> LinkConfig {
-    config_from(VALID_PROFILE)
+    config_with(None)
 }
 
 fn commissioned() -> LinkConfig {
-    config_from(&format!("{VALID_PROFILE}{LIFT_AXIS}"))
+    config_with(Some(geometry()))
 }
 
 struct Harness {
@@ -130,7 +125,7 @@ impl Harness {
     }
 
     /// Take packets as a stuck writer would: queued for USB but not yet claimed.
-    fn take_unclaimed(&mut self) -> Vec<sans_core::Transmit> {
+    fn take_unclaimed(&mut self) -> Vec<sans_odrive::Transmit> {
         let mut taken = Vec::new();
         while let Some(transmit) = self.engine.take_transmit() {
             taken.push(transmit);
@@ -222,14 +217,14 @@ fn connect_with_usb_serial(link: &mut Harness, usb_serial: &str) {
 }
 
 #[test]
-fn identity_mismatch_between_profile_usb_string_and_board_endpoint_blocks() {
+fn identity_mismatch_between_configured_usb_string_and_board_endpoint_blocks() {
     let mut usb_differs = Harness::new(uncommissioned(), FakeFibre::compatible());
     connect_with_usb_serial(&mut usb_differs, "316536713336");
     let status = usb_differs.engine.status();
     assert_eq!(status.phase, LinkPhase::Blocked);
-    assert!(
-        status.blockers[0].contains("USB serial 316536713336 does not match"),
-        "{status:?}"
+    assert_eq!(
+        status.blockers[0],
+        "USB serial 316536713336 does not match the configured USB serial 316536713335"
     );
     assert!(
         usb_differs.wire.is_empty(),
@@ -242,9 +237,9 @@ fn identity_mismatch_between_profile_usb_string_and_board_endpoint_blocks() {
     endpoint_differs.connect();
     let status = endpoint_differs.engine.status();
     assert_eq!(status.phase, LinkPhase::Blocked);
-    assert!(
-        status.blockers[0].contains("board serial_number 316536713336 does not match"),
-        "{status:?}"
+    assert_eq!(
+        status.blockers[0],
+        "board serial_number 316536713336 does not match the configured USB serial 316536713335"
     );
     assert!(endpoint_differs.board.writes.is_empty());
 }
@@ -350,14 +345,17 @@ fn board_that_never_reports_idle_blocks_at_the_gate_deadline() {
 }
 
 #[test]
-fn uncommissioned_profile_writes_no_limit_and_rejects_energizing_commands() {
+fn uncommissioned_link_writes_no_limit_and_rejects_energizing_commands() {
     let mut link = Harness::new(uncommissioned(), FakeFibre::compatible());
     link.connect();
     link.run_for(50);
 
     let status = link.engine.status();
     assert_eq!(status.phase, LinkPhase::Blocked);
-    assert!(status.blockers[0].contains("uncommissioned"), "{status:?}");
+    assert_eq!(
+        status.blockers[0],
+        "lift axis is uncommissioned: no axis geometry is configured, so positions cannot be converted"
+    );
     assert_eq!(link.board.requested_states(), vec![1]);
     assert_eq!(link.board.writes.len(), 1, "only the idle write");
 
@@ -469,10 +467,10 @@ fn hold_next_telemetry_read(link: &mut Harness) -> Vec<u8> {
 }
 
 fn reversed() -> LinkConfig {
-    config_from(&format!(
-        "{VALID_PROFILE}{}",
-        LIFT_AXIS.replace("direction = \"normal\"", "direction = \"reversed\"")
-    ))
+    config_with(Some(AxisGeometry {
+        direction: AxisDirection::Reversed,
+        ..geometry()
+    }))
 }
 
 #[test]
@@ -1164,21 +1162,10 @@ fn clear_errors_does_not_succeed_on_non_finite_telemetry() {
 
 #[test]
 fn move_target_that_converts_to_a_non_finite_native_value_is_rejected_unsent() {
-    let profile = format!(
-        "{VALID_PROFILE}{}",
-        LIFT_AXIS
-            .replace("mm_per_turn = 8.0", "mm_per_turn = 1.0e-38")
-            .replace("velocity_limit_mm_s = 6.0", "velocity_limit_mm_s = 1.0e-39")
-            .replace(
-                "acceleration_limit_mm_s2 = 4.0",
-                "acceleration_limit_mm_s2 = 1.0e-39"
-            )
-            .replace(
-                "deceleration_limit_mm_s2 = 2.0",
-                "deceleration_limit_mm_s2 = 1.0e-39"
-            )
-    );
-    let mut link = armed(config_from(&profile));
+    let mut link = armed(config_with(Some(AxisGeometry {
+        mm_per_turn: 1.0e-38,
+        ..geometry()
+    })));
     link.submit(
         1,
         LinkCommand::MoveAbsolute { position_mm: -40.0 },
@@ -1455,7 +1442,7 @@ fn ignored_reply_count_changes_are_coalesced_but_phase_changes_are_not() {
 
 /// Arm a link, hold one telemetry read in flight, then submit an urgent
 /// energizing command whose write the writer has not claimed yet.
-fn held_urgent_energizing(command: LinkCommand) -> (Harness, Vec<u8>, sans_core::Transmit) {
+fn held_urgent_energizing(command: LinkCommand) -> (Harness, Vec<u8>, sans_odrive::Transmit) {
     let mut link = armed(commissioned());
     let read = hold_next_telemetry_read(&mut link);
     link.engine

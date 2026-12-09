@@ -9,14 +9,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 
+use sans_odrive::{
+    spawn_link, DiscoveryRecord, FibreOpener, LinkCommand, LinkConfig, LinkEvent, LinkHandle,
+    LinkPhase, LinkRunner, LinkStatus, Priority, TelemetrySample, TelemetryValues, Ticket,
+};
+
 use crate::camera::{CapturePair, CapturePairError};
+use crate::device_values::link_settings;
 use crate::lift::{
     LiftEvent, LiftFault, LiftOperations, LiftOutcome, LiftRejection, LiftRequest, OperationId,
     StopCause, VacuumEvidence,
-};
-use crate::odrive::{
-    spawn_link, DiscoveryRecord, FibreOpener, LinkCommand, LinkConfig, LinkEvent, LinkHandle,
-    LinkPhase, LinkRunner, LinkStatus, Priority, TelemetrySample, TelemetryValues, Ticket,
 };
 use crate::stop::{Relays, StopControl, StopStatus, StopVerdict};
 use crate::{prepare_machine_profile, PreparedMachineProfile, StartupError};
@@ -1479,10 +1481,10 @@ impl LiftAxis {
             finished: Vec::new(),
             cutoffs: Vec::new(),
         };
-        let config = match LinkConfig::from_profile(profile.profile()) {
+        let config = match LinkConfig::new(link_settings(profile.profile())) {
             Ok(config) => config,
-            Err(problems) => {
-                let reason = problems.join("; ");
+            Err(error) => {
+                let reason = error.to_string();
                 log::error!("lift axis unavailable: {reason}");
                 lift.status = LiftAxisStatus::unavailable(reason);
                 return lift;

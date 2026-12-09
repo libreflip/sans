@@ -16,11 +16,12 @@ use std::time::{Duration, Instant, SystemTime};
 use sans_core::{
     bootstrap, CameraCaptureError, CameraRole, CapturePair, CapturePairError, CaptureStatus,
     CapturedFrame, ControllerHandle, ControllerIntent, ControllerMachine, ControllerSnapshot,
-    CropGeometry, FibreOpener, Led, LinkPhase, MachineBoard, MachineEvent, MachineFactory,
-    MachineScreen, OpenedBoard, PreparedMachineProfile, Relay, ScanReadiness, SetupBlocker,
-    SetupDiagnostic, SetupState, StopCause, StopVerdict,
+    CropGeometry, Led, MachineBoard, MachineEvent, MachineFactory, MachineScreen, OpenedBoard,
+    PreparedMachineProfile, Relay, ScanReadiness, SetupBlocker, SetupDiagnostic, SetupState,
+    StopCause, StopVerdict,
 };
-use support::fake_fibre::*;
+use sans_odrive::fake_fibre::*;
+use sans_odrive::{FibreOpener, LinkPhase};
 use support::{recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS};
 
 const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");

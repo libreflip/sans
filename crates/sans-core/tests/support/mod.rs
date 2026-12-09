@@ -1,8 +1,6 @@
 //! Shared integration-test support.
 #![allow(dead_code)]
 
-pub mod fake_fibre;
-
 use std::time::{Duration, Instant};
 
 use sans_core::{ControllerHandle, ControllerSnapshot};
