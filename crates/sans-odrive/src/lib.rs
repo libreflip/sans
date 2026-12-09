@@ -22,6 +22,6 @@ pub use self::engine::{
     AxisState, CommandResult, DiscoveryRecord, LinkCommand, LinkEngine, LinkEvent, LinkPhase,
     LinkStatus, Priority, TelemetrySample, TelemetryValues, Ticket, TorqueSettings, Transmit,
 };
-pub use self::runner::{spawn_link, LinkClosed, LinkHandle, LinkRunner};
+pub use self::runner::{spawn_link, LinkClosed, LinkHandle, LinkRunner, LinkWriter, Submission};
 pub use self::transport::{FibreConnection, FibreOpener, OpenRequest, PacketReader, PacketWriter};
 pub use self::usb::UsbFibreOpener;

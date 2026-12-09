@@ -1,5 +1,6 @@
 //! Host lift-axis operations: the motion policy the retired Ligature firmware
-//! used to own, on top of the stock ODrive link.
+//! used to own, on top of the stock ODrive link. Private: callers drive it
+//! through [`crate::LiftAxis`], which also runs Stop and the event pump.
 //!
 //! [`LiftOperations`] has no threads, no USB and no clock. It takes operation
 //! requests, every lift-axis [`LinkEvent`] and the current time, submits typed
@@ -14,27 +15,17 @@
 //!
 //! # Integration contract
 //!
-//! - `LiftOperations` is the only writer of lift-axis commands on its link. No
-//!   other code submits a link command to the same link. Requesting a
-//!   reconnect is allowed and arrives as an epoch change.
+//! [`crate::LiftAxis`] holds the link's only writer and calls this module; the
+//! crate documentation states the caller's side of the contract.
+//!
 //! - The port submits one command and returns its ticket, or `None` if the
 //!   link is closed. A closed link while the axis is armed or an operation is
 //!   active latches Stop.
 //! - Cancel and Stop use urgent priority. An urgent command retires ordinary
 //!   commands that have not left the host; those retirements arrive for
 //!   tickets the module no longer waits on and are ignored as stale.
-//! - The caller feeds every link event, in order, with a monotonic time, and
-//!   calls [`LiftOperations::poll`] no later than
-//!   [`LiftOperations::next_wakeup`]. After each call it drains the link's
-//!   output and [`LiftOperations::take_event`].
 //! - The module cannot detect a dropped event. Its deadlines then end the
 //!   operation in Stop.
-//! - Vacuum evidence is supplied fresh on each `start` and is never cached.
-//!   Confirmed off means an exact `OK` to a vacuum-off or all-off command on
-//!   the current Monospace connection, with no vacuum-on command since.
-//!   Unknown state, a failed relay command or a Monospace reconnect is not
-//!   confirmed off. The module cannot check this provenance; the caller is
-//!   responsible for it. The module checks vacuum evidence at `start` only.
 //! - Stop evidence is reported, never judged: `crate::stop::StopControl`
 //!   adds Monospace `ALL OFF`, the Stop deadline and Confirmed or
 //!   Unconfirmed Stop.
@@ -122,13 +113,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::config::{LiftAxisProfile, LiftDirection, MotionProfile};
 use sans_odrive::{
-    AxisState, CommandResult, LinkCommand, LinkEvent, LinkPhase, LinkStatus, Priority,
-    TelemetrySample, TelemetryValues, Ticket, TorqueSettings,
+    AxisDirection, AxisState, CommandResult, LinkCommand, LinkEvent, LinkPhase, LinkStatus,
+    Priority, TelemetrySample, TelemetryValues, Ticket, TorqueSettings,
 };
 
-use crate::MachineProfile;
+use crate::config::{AxisSettings, LiftConfig, MotionSettings};
+use crate::stop::StopStatus;
 
 /// A process-lifetime operation identity; never reused.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -152,7 +143,7 @@ pub enum LiftRequest {
     /// Lower until contact and hold the press. With a post-turn page width,
     /// emits [`LiftEvent::TurnBlowerCutoff`] on the way down.
     Touchdown {
-        /// Optional press current in amps; otherwise use the Machine profile.
+        /// Optional press current in amps; otherwise the configured default.
         /// Must be positive and at most the board's current limit.
         press_current_a: Option<f32>,
         /// Optional firmware velocity limit in mm/s; otherwise use the lower of
@@ -170,7 +161,7 @@ pub enum LiftRequest {
     },
 }
 
-/// Page-turn legs, each at a Machine-profile Lift percentage of the page width.
+/// Page-turn legs, each at a configured Lift percentage of the page width.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageTurnLeg {
     /// Up to the classification-start percentage, where pickup is first checked.
@@ -199,7 +190,7 @@ pub enum VacuumEvidence {
 /// Why a request was refused; nothing was submitted.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiftRejection {
-    /// `[odrive.lift_axis]` is absent.
+    /// The lift axis is not commissioned.
     Uncommissioned,
     /// A Stop latch is set; clear it first.
     Latched,
@@ -213,7 +204,7 @@ pub enum LiftRejection {
     PositionUntrusted,
     /// No Touchdown position is recorded.
     NoTouchdownPosition,
-    /// The page width is not finite or outside the profile bounds.
+    /// The page width is not finite or outside the configured bounds.
     InvalidPageWidth(f32),
     /// The target is not finite or outside the commissioned travel.
     InvalidTarget(f32),
@@ -309,7 +300,7 @@ pub enum LiftOutcome {
     Fault(LiftFault),
 }
 
-/// Module output.
+/// Lift-axis output, in one ordered queue.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiftEvent {
     /// The one finish of an accepted operation.
@@ -322,9 +313,18 @@ pub enum LiftEvent {
         outcome: LiftOutcome,
     },
     /// A post-turn Touchdown passed the blower-off height; switch the Turn blower off.
+    /// It always precedes its Touchdown's finish.
     TurnBlowerCutoff {
         /// The Touchdown.
         id: OperationId,
+    },
+    /// The latched Stop changed: it latched, its verdict or notice changed,
+    /// or it cleared.
+    StopChanged {
+        /// The Stop status before the change.
+        previous: Option<StopStatus>,
+        /// The Stop status now.
+        current: Option<StopStatus>,
     },
 }
 
@@ -360,12 +360,14 @@ pub struct LiftStatus {
     pub stop_evidence: Option<StopEvidence>,
     /// How many Stops have been dispatched; each starts fresh axis evidence.
     pub stops: u64,
+    /// Whether a restore of the ODrive's own limits is in flight.
+    pub restoring_board_limits: bool,
 }
 
 /// Owns every lift-axis operation on one link. See the module documentation.
-pub struct LiftOperations {
-    axis: Option<LiftAxisProfile>,
-    motion: MotionProfile,
+pub(crate) struct LiftOperations {
+    axis: Option<AxisSettings>,
+    motion: MotionSettings,
     page_width_mm: (f32, f32),
     max_age: Duration,
     urgent_deadline: Duration,
@@ -476,19 +478,23 @@ enum Step {
 
 /// Submits one lift-axis link command and returns its ticket, or `None` when
 /// the link is closed.
-pub type LinkPort<'a> = dyn FnMut(LinkCommand, Priority) -> Option<Ticket> + 'a;
+pub(crate) type LinkPort<'a> = dyn FnMut(LinkCommand, Priority) -> Option<Ticket> + 'a;
 type Port<'a> = LinkPort<'a>;
 
 impl LiftOperations {
-    /// Build from the validated Machine profile. An uncommissioned lift axis
-    /// rejects every request.
-    pub fn new(profile: &MachineProfile) -> Self {
+    /// Build from checked settings. An uncommissioned lift axis rejects
+    /// every request.
+    pub fn new(config: &LiftConfig) -> Self {
+        let settings = &config.settings;
         Self {
-            axis: profile.odrive.lift_axis.clone(),
-            motion: profile.motion.clone(),
-            page_width_mm: (profile.page_width.minimum_mm, profile.page_width.maximum_mm),
-            max_age: Duration::from_millis(profile.odrive.telemetry_max_age_ms),
-            urgent_deadline: Duration::from_millis(profile.odrive.urgent_deadline_ms),
+            axis: settings.axis.clone(),
+            motion: settings.motion.clone(),
+            page_width_mm: (
+                settings.page_width_minimum_mm,
+                settings.page_width_maximum_mm,
+            ),
+            max_age: settings.telemetry_max_age,
+            urgent_deadline: settings.urgent_deadline,
             epoch: 0,
             verified: false,
             latest: None,
@@ -500,7 +506,7 @@ impl LiftOperations {
             pressed: false,
             restore: Restore::Ready,
             board_torque: TorqueSettings::default(),
-            axis_index: profile.odrive.axis,
+            axis_index: settings.board_axis,
             live_hold_limit_mm: None,
             board_deceleration_mm_s2: None,
             latch: None,
@@ -587,13 +593,13 @@ impl LiftOperations {
             }
         }
         let timeout = match phase {
-            Phase::Home => axis.home_timeout_ms,
-            _ => axis.move_timeout_ms,
+            Phase::Home => axis.home_timeout,
+            _ => axis.move_timeout,
         };
         if matches!(phase, Phase::Home | Phase::Disarm) {
             self.clear_press_state();
         }
-        let id = self.begin(now, Duration::from_millis(timeout), phase);
+        let id = self.begin(now, timeout, phase);
         self.submit_phase(now, link);
         Ok(id)
     }
@@ -615,7 +621,7 @@ impl LiftOperations {
             | Phase::Cancel { .. }
             | Phase::HomeCancel => {}
             Phase::Home => {
-                let deadline = now + Duration::from_millis(self.axis().cancel_timeout_ms);
+                let deadline = now + self.axis().cancel_timeout;
                 let active = self.active.as_mut().expect("checked");
                 active.phase = Phase::HomeCancel;
                 active.limit_a = None;
@@ -662,11 +668,7 @@ impl LiftOperations {
         if values.axis_state != AxisState::Idle {
             return Err(LiftRejection::NotIdle);
         }
-        let id = self.begin(
-            now,
-            Duration::from_millis(axis.move_timeout_ms),
-            Phase::Clear,
-        );
+        let id = self.begin(now, axis.move_timeout, Phase::Clear);
         self.submit(LinkCommand::ClearErrors, Priority::Ordinary, link);
         Ok(id)
     }
@@ -740,12 +742,13 @@ impl LiftOperations {
             live_hold_mm: self.live_hold_mm,
             stop_evidence: self.stop_evidence,
             stops: self.stops,
+            restoring_board_limits: self.restoring_board_limits(),
         }
     }
 
     // ----- acceptance ----------------------------------------------------------
 
-    fn axis(&self) -> &LiftAxisProfile {
+    fn axis(&self) -> &AxisSettings {
         self.axis.as_ref().expect("checked at acceptance")
     }
 
@@ -765,8 +768,8 @@ impl LiftOperations {
     fn check_target(&self, target_mm: f32) -> Result<f32, LiftRejection> {
         let axis = self.axis();
         if target_mm.is_finite()
-            && target_mm >= axis.travel_minimum_mm
-            && target_mm <= axis.travel_maximum_mm
+            && target_mm >= axis.geometry.travel_minimum_mm
+            && target_mm <= axis.geometry.travel_maximum_mm
         {
             Ok(target_mm)
         } else {
@@ -865,7 +868,7 @@ impl LiftOperations {
             self.board_torque
                 .velocity_turns_s
                 .min(self.board_torque.trajectory_velocity_turns_s),
-            |v| v / axis.mm_per_turn,
+            |v| v / axis.geometry.mm_per_turn,
         );
         self.board_torque
             .check(self.axis_index, press_a, speed_turns)
@@ -873,13 +876,13 @@ impl LiftOperations {
         let values = self.fresh(now).ok_or(LiftRejection::NoFreshSample)?;
         if values
             .velocity_mm_s
-            .is_none_or(|v| v.abs() > axis.stationary_velocity_mm_s)
+            .is_none_or(|v| v.abs() > axis.geometry.stationary_velocity_mm_s)
         {
             return Err(LiftRejection::NotStationary);
         }
-        let limit_mm = axis.travel_minimum_mm;
-        if !(limit_mm >= axis.travel_minimum_mm
-            && limit_mm <= axis.travel_maximum_mm
+        let limit_mm = axis.geometry.travel_minimum_mm;
+        if !(limit_mm >= axis.geometry.travel_minimum_mm
+            && limit_mm <= axis.geometry.travel_maximum_mm
             && limit_mm < start_mm - axis.touchdown_no_progress_mm)
         {
             return Err(LiftRejection::NoDescentRoom);
@@ -888,7 +891,7 @@ impl LiftOperations {
             start_mm,
             limit_mm,
             press_a,
-            velocity_mm_s: speed_turns * axis.mm_per_turn,
+            velocity_mm_s: speed_turns * axis.geometry.mm_per_turn,
             cutoff_mm,
         })
     }
@@ -1030,7 +1033,9 @@ impl LiftOperations {
             let cause = StopCause::Uncertain("cancel without a fresh sample".into());
             return self.stop(cause, link);
         };
-        let inside = |mm: f32| mm >= axis.travel_minimum_mm && mm <= axis.travel_maximum_mm;
+        let inside = |mm: f32| {
+            mm >= axis.geometry.travel_minimum_mm && mm <= axis.geometry.travel_maximum_mm
+        };
         if !inside(position) {
             return self.stop(
                 StopCause::Uncertain(format!("cancel position {position} mm is outside travel")),
@@ -1045,7 +1050,7 @@ impl LiftOperations {
             let deceleration = self
                 .board_deceleration_mm_s2
                 .filter(|mm_s2| mm_s2.is_finite() && *mm_s2 > 0.0);
-            let reach = if speed <= axis.stationary_velocity_mm_s {
+            let reach = if speed <= axis.geometry.stationary_velocity_mm_s {
                 0.0
             } else if let Some(deceleration) = deceleration {
                 speed * (self.max_age + self.urgent_deadline).as_secs_f32()
@@ -1068,7 +1073,7 @@ impl LiftOperations {
         if let Some(active) = self.active.as_mut() {
             active.phase = Phase::Cancel { fault };
             active.limit_a = None;
-            active.deadline = now + Duration::from_millis(axis.cancel_timeout_ms);
+            active.deadline = now + axis.cancel_timeout;
         }
         self.submit(
             LinkCommand::MoveAbsolute {
@@ -1117,7 +1122,7 @@ impl LiftOperations {
                 self.board_current_a = Some(amps);
             }
             if let (Some(turns), Some(axis)) = (discovery.deceleration_turns_per_s2, &self.axis) {
-                self.board_deceleration_mm_s2 = Some(turns * axis.mm_per_turn);
+                self.board_deceleration_mm_s2 = Some(turns * axis.geometry.mm_per_turn);
             }
         }
         self.epoch = status.epoch;
@@ -1240,7 +1245,7 @@ impl LiftOperations {
         let Some(axis) = self.axis.clone() else {
             return;
         };
-        let stationary = velocity.abs() <= axis.stationary_velocity_mm_s;
+        let stationary = velocity.abs() <= axis.geometry.stationary_velocity_mm_s;
         let taken_at = sample.taken_at();
         if self.stop_evidence == Some(StopEvidence::Pending)
             && self.stop_confirmed_at.is_some_and(|at| taken_at > at)
@@ -1264,16 +1269,18 @@ impl LiftOperations {
         // move whose target is inside travel; it must never rise past its start.
         let upper_mm = match self.active.as_ref().map(|active| &active.phase) {
             Some(Phase::Descend { touchdown, .. } | Phase::Hold { touchdown, .. }) => axis
+                .geometry
                 .travel_maximum_mm
                 .max(touchdown.start_mm + axis.position_tolerance_mm),
-            _ => axis.travel_maximum_mm,
+            _ => axis.geometry.travel_maximum_mm,
         };
         if self.latch.is_none()
             && ((self.live_hold_mm.is_some()
                 && self
                     .live_hold_limit_mm
                     .is_some_and(|limit| position <= limit))
-                || (check_travel && (position < axis.travel_minimum_mm || position > upper_mm)))
+                || (check_travel
+                    && (position < axis.geometry.travel_minimum_mm || position > upper_mm)))
         {
             return self.stop(
                 StopCause::Uncertain("lift motion left its travel or contact hold limit".into()),
@@ -1417,7 +1424,7 @@ fn odrive_errors(values: &TelemetryValues) -> Option<String> {
 
 /// Judge one fresh sample taken after the active command's confirmation.
 fn sample_step(
-    axis: &LiftAxisProfile,
+    axis: &AxisSettings,
     motor_direction: i32,
     active: &mut Active,
     values: &TelemetryValues,
@@ -1445,12 +1452,12 @@ fn sample_step(
             values.controller_error
         ))
     };
-    let dwell = Duration::from_millis(axis.touchdown_dwell_ms);
+    let dwell = axis.touchdown_dwell;
     // Measured current in the descent direction; opposite torque never counts.
     let descent_iq_a = motor_direction as f32
-        * match axis.direction {
-            LiftDirection::Normal => -values.iq_measured_a,
-            LiftDirection::Reversed => values.iq_measured_a,
+        * match axis.geometry.direction {
+            AxisDirection::Normal => -values.iq_measured_a,
+            AxisDirection::Reversed => values.iq_measured_a,
         };
     let stalled = |press_a: f32| {
         descent_iq_a >= axis.touchdown_saturation_percent / 100.0 * press_a && stationary
@@ -1549,7 +1556,7 @@ fn sample_step(
             if position <= touchdown.limit_mm {
                 return Step::Cancel(LiftFault::TravelExhausted);
             }
-            let grace = Duration::from_millis(axis.touchdown_grace_ms);
+            let grace = axis.touchdown_grace;
             let in_grace = active.confirmed_at.is_some_and(|at| taken_at < at + grace);
             let Some(contact) = advance(window, !in_grace && stalled(touchdown.press_a)) else {
                 return Step::Wait;
@@ -1558,14 +1565,14 @@ fn sample_step(
                 return Step::Cancel(LiftFault::NoProgress);
             }
             // Outside travel there is no safe cancel either.
-            if contact.position_mm > axis.travel_maximum_mm {
+            if contact.position_mm > axis.geometry.travel_maximum_mm {
                 return Step::Stop(format!(
                     "contact at {} mm is above the travel maximum",
                     contact.position_mm
                 ));
             }
-            let limit_mm =
-                (contact.position_mm - axis.touchdown_hold_depth_mm).max(axis.travel_minimum_mm);
+            let limit_mm = (contact.position_mm - axis.touchdown_hold_depth_mm)
+                .max(axis.geometry.travel_minimum_mm);
             Step::Hold { limit_mm }
         }
         Phase::Hold {

@@ -1,19 +1,19 @@
 //! Cross-board Stop: one latch, both boards, one verdict.
 //!
 //! [`StopControl`] sits beside [`LiftOperations`]. It has no threads, no I/O
-//! and no clock. The Stop latch is the lift module's own: whoever sets it,
+//! and no clock. The Stop latch belongs to the lift axis's operations: whoever sets it,
 //! an operator Stop, the physical button, a lift fault, an ODrive error
 //! (other than the minimum-endstop flag alone while the endstop is pressed)
 //! or a lost link, `StopControl` sees the latch and sends Monospace `ALL OFF`
 //! once for it.
-//! It then judges Confirmed or Unconfirmed Stop within the Machine profile's
-//! `timeouts.stop_terminal_ms`, counted from controller receipt.
+//! It then judges Confirmed or Unconfirmed Stop within the configured Stop
+//! budget, counted from receipt.
 //!
 //! # Stop mapping and evidence
 //!
 //! - Lift axis: an urgent Disarm, submitted without waiting. Evidence is
 //!   [`StopEvidence::Stationary`]: a confirmed Disarm followed by a fresh
-//!   idle, stationary sample. The lift module withdraws it on contradiction,
+//!   idle, stationary sample. The lift axis withdraws it on contradiction,
 //!   link loss or a new epoch.
 //! - Monospace: an ordinary `ALL OFF` whose exact `OK` arrives within the
 //!   remaining budget on the current connection. The urgent writer is not
@@ -24,26 +24,28 @@
 //!   upgrades it; a Confirmed Stop drops to Unconfirmed if the axis evidence
 //!   is withdrawn.
 //! - Recovery: Clear Stop is accepted only from Confirmed Stop and runs the
-//!   lift module's `clear_fault`, which never arms. Position trust follows fresh
+//!   lift axis's `clear_fault`, which never arms. Position trust follows fresh
 //!   native homed/encoder evidence; Home is needed only without a valid reference.
 //!
 //! # Integration contract
 //!
-//! Call [`StopControl::observe`] after every [`LiftOperations`] call and link
-//! event, and call it no later than [`StopControl::next_wakeup`]. The
-//! `relays` port sends `ALL OFF` and waits at most the given duration for
-//! its `OK`; it is called at most once per observed latch or explicit Stop.
+//! Private: [`crate::LiftAxis`] calls [`StopControl::observe`] at the end of
+//! every entry, after the lift axis's own work and its deadlines. The
+//! [`AllOff`] closure sends `ALL OFF` and waits at most the given duration
+//! for its `OK`; it is called at most once per observed latch or explicit Stop.
 
 use std::time::{Duration, Instant};
 
-use crate::lift::{
+use crate::operations::{
     LiftEvent, LiftFault, LiftOperations, LiftOutcome, LiftRejection, LinkPort, OperationId,
     StopCause, StopEvidence,
 };
-use crate::MachineProfile;
 
 /// Sends Monospace `ALL OFF` and waits at most the given time for its `OK`.
-pub type Relays<'a> = dyn FnMut(Duration) -> Result<(), String> + 'a;
+///
+/// The lift axis borrows it per call, because the board that answers it can
+/// arrive late, be lost, or be busy with other work between calls.
+pub type AllOff<'a> = dyn FnMut(Duration) -> Result<(), String> + 'a;
 
 /// How a latched Stop stands.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,31 +77,32 @@ pub struct StopStatus {
 pub enum ClearRefused {
     /// Only a Confirmed Stop can be cleared in software.
     NotConfirmed,
-    /// The lift module refused `clear_fault`.
+    /// The lift axis refused `clear_fault`.
     Lift(LiftRejection),
 }
 
 /// Judges cross-board Stop. See the module documentation.
-pub struct StopControl {
+pub(crate) struct StopControl {
     budget: Duration,
     record: Option<Record>,
 }
 
 struct Record {
     cause: StopCause,
-    /// The lift module's Stop count this attempt follows.
+    /// The lift axis's Stop count this attempt follows.
     stops: u64,
     deadline: Instant,
-    relays: Result<(), String>,
+    /// The `ALL OFF` reply.
+    all_off: Result<(), String>,
     verdict: StopVerdict,
     notice: Option<String>,
 }
 
 impl StopControl {
-    /// Use the profile's `timeouts.stop_terminal_ms` as the budget.
-    pub fn new(profile: &MachineProfile) -> Self {
+    /// Judge each Stop within `budget`, counted from receipt.
+    pub fn new(budget: Duration) -> Self {
         Self {
-            budget: Duration::from_millis(profile.timeouts.stop_terminal_ms),
+            budget,
             record: None,
         }
     }
@@ -115,20 +118,20 @@ impl StopControl {
         cause: StopCause,
         ops: &mut LiftOperations,
         link: &mut LinkPort<'_>,
-        relays: &mut Relays<'_>,
+        all_off: &mut AllOff<'_>,
     ) {
         ops.stop(cause.clone(), link);
         match self.record.as_mut() {
             Some(record) if record.verdict == StopVerdict::Confirming => {
                 record.stops = ops.status(now).stops;
             }
-            _ => self.dispatch(now, cause, ops, relays),
+            _ => self.dispatch(now, cause, ops, all_off),
         }
-        self.observe(now, ops, relays);
+        self.observe(now, ops, all_off);
     }
 
     /// Follow the lift latch and judge the verdict at `now`.
-    pub fn observe(&mut self, now: Instant, ops: &LiftOperations, relays: &mut Relays<'_>) {
+    pub fn observe(&mut self, now: Instant, ops: &LiftOperations, all_off: &mut AllOff<'_>) {
         let status = ops.status(now);
         let Some(cause) = status.latch else {
             self.record = None;
@@ -139,9 +142,9 @@ impl StopControl {
             .as_ref()
             .is_none_or(|record| record.stops != status.stops)
         {
-            // The lift module latched or stopped again on its own: a fault,
+            // The lift axis latched or stopped again on its own: a fault,
             // a lost link or a failed clear. That is a new attempt.
-            self.dispatch(now, cause, ops, relays);
+            self.dispatch(now, cause, ops, all_off);
         }
         let record = self.record.as_mut().expect("dispatched");
         record.verdict = judge(record, now, status.stop_evidence);
@@ -200,16 +203,16 @@ impl StopControl {
         now: Instant,
         cause: StopCause,
         ops: &LiftOperations,
-        relays: &mut Relays<'_>,
+        all_off: &mut AllOff<'_>,
     ) {
-        let relays = relays(self.budget);
+        let all_off = all_off(self.budget);
         // The first cause stays, as it does in the lift latch.
         let cause = self.record.take().map_or(cause, |record| record.cause);
         self.record = Some(Record {
             cause,
             stops: ops.status(now).stops,
             deadline: now + self.budget,
-            relays,
+            all_off,
             verdict: StopVerdict::Confirming,
             notice: None,
         });
@@ -223,7 +226,7 @@ fn judge(record: &Record, now: Instant, evidence: Option<StopEvidence>) -> StopV
     if matches!(record.verdict, StopVerdict::Unconfirmed { .. }) {
         return record.verdict.clone();
     }
-    if let Err(error) = &record.relays {
+    if let Err(error) = &record.all_off {
         return unconfirmed(&format!("ALL OFF was not confirmed: {error}"));
     }
     match evidence {

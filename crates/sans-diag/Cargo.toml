@@ -6,6 +6,7 @@ version = "0.1.0"
 
 [dependencies]
 sans-core = { path = "../sans-core" }
+sans-lift = { path = "../sans-lift" }
 sans-monospace = { path = "../sans-monospace" }
 sans-odrive = { path = "../sans-odrive" }
 

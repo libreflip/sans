@@ -1,13 +1,13 @@
-//! Diagnostic commands composed from production lift and cross-board Stop policy.
+//! Diagnostic commands driving the production lift axis and cross-board Stop.
 
 use std::str::FromStr;
 use std::time::Instant;
 
-use sans_core::{
-    LiftEvent, LiftOperations, LiftRequest, LiftStatus, LinkPort, MachineProfile, OperationId,
-    Relays, StopCause, StopControl, StopStatus, VacuumEvidence,
+use sans_lift::{
+    AllOff, LiftAxis, LiftConfig, LiftEvent, LiftRequest, LiftStatus, OperationId, StopCause,
+    StopStatus, VacuumEvidence,
 };
-use sans_odrive::{LinkEvent, TelemetrySample};
+use sans_odrive::{LinkEvent, LinkWriter, TelemetrySample};
 
 pub(super) const HELP: &str = "home | arm | disarm | move <absolute-mm> | touchdown <amps> [mm/s] | lift <absolute-mm> | cancel | stop | clear-fault | status | quit";
 
@@ -82,18 +82,16 @@ impl Command {
 }
 
 pub(super) struct Diagnostic {
-    ops: LiftOperations,
-    stop: StopControl,
+    lift: LiftAxis,
     vacuum: VacuumEvidence,
     latest: Option<TelemetrySample>,
 }
 
 impl Diagnostic {
     /// Called only after the Monospace readiness gate confirms ALL OFF.
-    pub(super) fn new(profile: &MachineProfile) -> Self {
+    pub(super) fn new(config: LiftConfig, writer: LinkWriter) -> Self {
         Self {
-            ops: LiftOperations::new(profile),
-            stop: StopControl::new(profile),
+            lift: LiftAxis::new(config, writer),
             vacuum: VacuumEvidence::ConfirmedOff,
             latest: None,
         }
@@ -103,8 +101,7 @@ impl Diagnostic {
         &mut self,
         now: Instant,
         command: Command,
-        link: &mut LinkPort<'_>,
-        relays: &mut Relays<'_>,
+        all_off: &mut AllOff<'_>,
     ) -> Result<Option<OperationId>, String> {
         let request = match command {
             Command::Home => LiftRequest::Home,
@@ -120,7 +117,7 @@ impl Diagnostic {
                 let current = self
                     .latest
                     .as_ref()
-                    .filter(|sample| sample.epoch() == self.ops.status(now).epoch)
+                    .filter(|sample| sample.epoch() == self.lift.status(now).epoch)
                     .and_then(|sample| sample.fresh_values(now))
                     .and_then(|values| values.position_mm)
                     .ok_or("lift needs a fresh position")?;
@@ -133,8 +130,8 @@ impl Diagnostic {
                 LiftRequest::MoveTo { position_mm }
             }
             Command::Cancel => {
-                if let Some(id) = self.ops.status(now).active {
-                    self.ops.cancel(now, id, link);
+                if let Some(id) = self.lift.status(now).active {
+                    self.lift.cancel(now, id, all_off);
                 }
                 return Ok(None);
             }
@@ -142,88 +139,69 @@ impl Diagnostic {
                 self.halt(
                     now,
                     StopCause::Requested(format!("diagnostic {command:?}")),
-                    link,
-                    relays,
+                    all_off,
                 );
                 return Ok(None);
             }
             Command::ClearFault => {
-                return if self.ops.status(now).latch.is_some() {
-                    self.stop
-                        .clear(now, &mut self.ops, link)
+                return if self.lift.stop_status().is_some() {
+                    self.lift
+                        .clear_stop(now, all_off)
                         .map(Some)
                         .map_err(|e| format!("{e:?}"))
                 } else {
-                    self.ops
-                        .clear_fault(now, link)
+                    self.lift
+                        .clear_fault(now, all_off)
                         .map(Some)
                         .map_err(|e| format!("{e:?}"))
                 };
             }
             Command::Status => return Ok(None),
         };
-        self.ops
-            .start(now, request, self.vacuum, link)
+        self.lift
+            .start(now, request, self.vacuum, all_off)
             .map(Some)
             .map_err(|e| format!("{e:?}"))
     }
 
-    pub(super) fn link_event(&mut self, now: Instant, event: &LinkEvent, link: &mut LinkPort<'_>) {
-        self.ops.handle_link_event(now, event, link);
+    pub(super) fn link_event(&mut self, now: Instant, event: &LinkEvent, all_off: &mut AllOff<'_>) {
+        self.lift.handle_link_event(now, event, all_off);
         if let LinkEvent::Telemetry(sample) = event {
             self.latest = Some(sample.clone());
         }
     }
 
-    pub(super) fn poll(&mut self, now: Instant, link: &mut LinkPort<'_>) {
-        self.ops.poll(now, link);
+    pub(super) fn poll(&mut self, now: Instant, all_off: &mut AllOff<'_>) {
+        self.lift.poll(now, all_off);
     }
 
-    pub(super) fn halt(
-        &mut self,
-        now: Instant,
-        cause: StopCause,
-        link: &mut LinkPort<'_>,
-        relays: &mut Relays<'_>,
-    ) {
-        self.stop.stop(now, cause, &mut self.ops, link, relays);
+    pub(super) fn halt(&mut self, now: Instant, cause: StopCause, all_off: &mut AllOff<'_>) {
+        self.lift.stop(now, cause, all_off);
     }
 
-    pub(super) fn board_lost(
-        &mut self,
-        now: Instant,
-        link: &mut LinkPort<'_>,
-        relays: &mut Relays<'_>,
-    ) {
+    pub(super) fn board_lost(&mut self, now: Instant, all_off: &mut AllOff<'_>) {
         self.vacuum = VacuumEvidence::NotConfirmedOff;
         self.halt(
             now,
             StopCause::LinkLost("Monospace connection lost".into()),
-            link,
-            relays,
+            all_off,
         );
     }
 
-    /// Observe Stop after every policy call and retain outcomes for logging.
-    pub(super) fn settle(&mut self, now: Instant, relays: &mut Relays<'_>) -> Vec<LiftEvent> {
-        let mut events = Vec::new();
-        while let Some(event) = self.ops.take_event() {
-            self.stop.note(&event);
-            events.push(event);
-        }
-        self.stop.observe(now, &self.ops, relays);
-        events
+    /// The lift axis's events since the last call, for logging.
+    pub(super) fn take_events(&mut self) -> Vec<LiftEvent> {
+        std::iter::from_fn(|| self.lift.take_event()).collect()
     }
 
     pub(super) fn status(&self, now: Instant) -> (LiftStatus, Option<StopStatus>) {
-        (self.ops.status(now), self.stop.status())
+        (self.lift.status(now), self.lift.stop_status())
     }
 
     pub(super) fn sample_summary(&self, now: Instant) -> String {
         let Some(sample) = self
             .latest
             .as_ref()
-            .filter(|s| s.epoch() == self.ops.status(now).epoch)
+            .filter(|s| s.epoch() == self.lift.status(now).epoch)
         else {
             return "no current-epoch sample".into();
         };
@@ -238,10 +216,6 @@ impl Diagnostic {
     }
 
     pub(super) fn next_wakeup(&self) -> Option<Instant> {
-        self.ops
-            .next_wakeup()
-            .into_iter()
-            .chain(self.stop.next_wakeup())
-            .min()
+        self.lift.next_wakeup()
     }
 }

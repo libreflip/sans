@@ -49,11 +49,11 @@ struct Shared {
     latest: Option<TelemetrySample>,
 }
 
-/// A cloneable handle whose calls never block on device I/O.
+/// A cloneable handle whose calls never block on device I/O. It reconnects
+/// and reads samples; only the link's [`LinkWriter`] submits commands.
 #[derive(Clone)]
 pub struct LinkHandle {
     inputs: Sender<Input>,
-    tickets: Arc<AtomicU64>,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -63,18 +63,6 @@ pub struct LinkHandle {
 pub struct LinkClosed;
 
 impl LinkHandle {
-    /// Queue a typed command and return its ticket at once.
-    ///
-    /// `Ok` means queued. Dropping the runner can discard work still in its
-    /// inbox; callers must stop submitting before teardown.
-    pub fn submit(&self, command: LinkCommand, priority: Priority) -> Result<Ticket, LinkClosed> {
-        let ticket = Ticket(self.tickets.fetch_add(1, Ordering::Relaxed));
-        self.inputs
-            .send(Input::Submit(ticket, command, priority))
-            .map_err(|_| LinkClosed)?;
-        Ok(ticket)
-    }
-
     /// End the current epoch and start one new connection attempt.
     pub fn reconnect(&self) {
         let _ = self.inputs.send(Input::Reconnect);
@@ -95,6 +83,80 @@ impl LinkHandle {
     }
 }
 
+/// One typed command a [`LinkWriter`] queued, with the ticket it allocated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Submission {
+    /// The ticket the command's result will carry.
+    pub ticket: Ticket,
+    /// The command.
+    pub command: LinkCommand,
+    /// Its priority.
+    pub priority: Priority,
+}
+
+type Sink = Box<dyn FnMut(Submission) -> Result<(), LinkClosed> + Send>;
+type Observer = Box<dyn FnMut(&Submission, Result<Ticket, LinkClosed>) + Send>;
+
+/// The only way to submit commands on a link. It holds the ticket counter
+/// and is not cloneable, so whoever owns it is the link's only writer.
+///
+/// [`spawn_link`] returns the one writer for its runner. [`LinkWriter::new`]
+/// builds a writer for a caller that drives a [`LinkEngine`] itself.
+pub struct LinkWriter {
+    sink: Sink,
+    observer: Option<Observer>,
+    next_ticket: u64,
+}
+
+impl LinkWriter {
+    /// A writer that hands each submission to `sink`, for a caller that
+    /// drives a [`LinkEngine`] itself and forwards them to
+    /// [`LinkEngine::submit`]. Tickets start at 1.
+    pub fn new(sink: impl FnMut(Submission) -> Result<(), LinkClosed> + Send + 'static) -> Self {
+        Self {
+            sink: Box::new(sink),
+            observer: None,
+            next_ticket: 1,
+        }
+    }
+
+    /// A writer for a link that never started: every submission is refused.
+    pub fn closed() -> Self {
+        Self::new(|_| Err(LinkClosed))
+    }
+
+    /// Call `observer` after every submission with its outcome, for logging.
+    pub fn inspect(
+        mut self,
+        observer: impl FnMut(&Submission, Result<Ticket, LinkClosed>) + Send + 'static,
+    ) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    /// Queue a typed command and return its ticket at once.
+    ///
+    /// `Ok` means queued. Dropping the runner can discard work still in its
+    /// inbox; callers must stop submitting before teardown.
+    pub fn submit(
+        &mut self,
+        command: LinkCommand,
+        priority: Priority,
+    ) -> Result<Ticket, LinkClosed> {
+        let submission = Submission {
+            ticket: Ticket(self.next_ticket),
+            command,
+            priority,
+        };
+        self.next_ticket += 1;
+        let result = (self.sink)(submission).map(|()| submission.ticket);
+        if let Some(observer) = self.observer.as_mut() {
+            observer(&submission, result);
+        }
+        result
+    }
+}
+
 /// Owns the link threads; dropping it stops them.
 pub struct LinkRunner {
     inputs: Sender<Input>,
@@ -107,12 +169,13 @@ impl Drop for LinkRunner {
 }
 
 /// Start the engine thread. It makes one connection attempt at once and no
-/// further attempt unless [`LinkHandle::reconnect`] is called.
+/// further attempt unless [`LinkHandle::reconnect`] is called. The returned
+/// [`LinkWriter`] is the only writer the link has.
 pub fn spawn_link<E>(
     config: LinkConfig,
     opener: Box<dyn FibreOpener>,
     events: Sender<E>,
-) -> io::Result<(LinkHandle, LinkRunner)>
+) -> io::Result<(LinkHandle, LinkWriter, LinkRunner)>
 where
     E: From<LinkEvent> + Send + 'static,
 {
@@ -120,9 +183,18 @@ where
     let shared = Arc::new(Mutex::new(Shared::default()));
     let handle = LinkHandle {
         inputs: inputs.clone(),
-        tickets: Arc::new(AtomicU64::new(1)),
         shared: Arc::clone(&shared),
     };
+    let submissions = inputs.clone();
+    let writer = LinkWriter::new(move |submission: Submission| {
+        submissions
+            .send(Input::Submit(
+                submission.ticket,
+                submission.command,
+                submission.priority,
+            ))
+            .map_err(|_| LinkClosed)
+    });
     let loopback = inputs.clone();
     thread::Builder::new()
         .name("sans-odrive-link".into())
@@ -140,7 +212,7 @@ where
             }
             .run(inbox);
         })?;
-    Ok((handle, LinkRunner { inputs }))
+    Ok((handle, writer, LinkRunner { inputs }))
 }
 
 /// A random starting point for the process-wide sequence counter.
