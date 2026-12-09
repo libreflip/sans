@@ -7,9 +7,10 @@
 
 use std::time::Duration;
 
+use sans_lift::{AxisSettings, LiftSettings, MotionSettings};
 use sans_odrive::{AxisDirection, AxisGeometry, LinkSettings};
 
-use crate::config::{LiftDirection, MachineProfile};
+use crate::config::{LiftAxisProfile, LiftDirection, MachineProfile};
 
 /// The ODrive link's plain values from a validated profile.
 pub fn link_settings(profile: &MachineProfile) -> LinkSettings {
@@ -22,15 +23,59 @@ pub fn link_settings(profile: &MachineProfile) -> LinkSettings {
         request_deadline: Duration::from_millis(odrive.request_deadline_ms),
         urgent_deadline: Duration::from_millis(odrive.urgent_deadline_ms),
         gate_deadline: Duration::from_millis(profile.timeouts.device_open_ms),
-        geometry: odrive.lift_axis.as_ref().map(|lift_axis| AxisGeometry {
-            direction: match lift_axis.direction {
-                LiftDirection::Normal => AxisDirection::Normal,
-                LiftDirection::Reversed => AxisDirection::Reversed,
-            },
-            mm_per_turn: lift_axis.mm_per_turn,
-            travel_minimum_mm: lift_axis.travel_minimum_mm,
-            travel_maximum_mm: lift_axis.travel_maximum_mm,
-            stationary_velocity_mm_s: lift_axis.stationary_velocity_mm_s,
+        geometry: odrive.lift_axis.as_ref().map(axis_geometry),
+    }
+}
+
+/// The lift axis's plain values from a validated profile. The lift axis
+/// reuses the link's axis geometry.
+pub fn lift_settings(profile: &MachineProfile) -> LiftSettings {
+    let odrive = &profile.odrive;
+    let motion = &profile.motion;
+    let millis = Duration::from_millis;
+    LiftSettings {
+        board_axis: odrive.axis,
+        telemetry_max_age: millis(odrive.telemetry_max_age_ms),
+        urgent_deadline: millis(odrive.urgent_deadline_ms),
+        stop_budget: millis(profile.timeouts.stop_terminal_ms),
+        page_width_minimum_mm: profile.page_width.minimum_mm,
+        page_width_maximum_mm: profile.page_width.maximum_mm,
+        motion: MotionSettings {
+            touchdown_press_current_a: motion.touchdown_press_current_a,
+            touchdown_velocity_limit_mm_s: motion.touchdown_velocity_limit_mm_s,
+            classification_start_percent: motion.classification_start_percent,
+            wiggle_start_percent: motion.wiggle_start_percent,
+            wiggle_retreat_percent: motion.wiggle_retreat_percent,
+            blower_on_percent: motion.blower_on_percent,
+            vacuum_off_percent: motion.vacuum_off_percent,
+            final_lift_percent: motion.final_lift_percent,
+            blower_off_descent_percent: motion.blower_off_descent_percent,
+        },
+        axis: odrive.lift_axis.as_ref().map(|lift_axis| AxisSettings {
+            geometry: axis_geometry(lift_axis),
+            position_tolerance_mm: lift_axis.position_tolerance_mm,
+            move_timeout: millis(lift_axis.move_timeout_ms),
+            home_timeout: millis(lift_axis.home_timeout_ms),
+            cancel_timeout: millis(lift_axis.cancel_timeout_ms),
+            touchdown_grace: millis(lift_axis.touchdown_grace_ms),
+            touchdown_dwell: millis(lift_axis.touchdown_dwell_ms),
+            touchdown_no_progress_mm: lift_axis.touchdown_no_progress_mm,
+            touchdown_saturation_percent: lift_axis.touchdown_saturation_percent,
+            touchdown_hold_depth_mm: lift_axis.touchdown_hold_depth_mm,
         }),
+    }
+}
+
+/// The one axis geometry the link and the lift axis share.
+fn axis_geometry(lift_axis: &LiftAxisProfile) -> AxisGeometry {
+    AxisGeometry {
+        direction: match lift_axis.direction {
+            LiftDirection::Normal => AxisDirection::Normal,
+            LiftDirection::Reversed => AxisDirection::Reversed,
+        },
+        mm_per_turn: lift_axis.mm_per_turn,
+        travel_minimum_mm: lift_axis.travel_minimum_mm,
+        travel_maximum_mm: lift_axis.travel_maximum_mm,
+        stationary_velocity_mm_s: lift_axis.stationary_velocity_mm_s,
     }
 }

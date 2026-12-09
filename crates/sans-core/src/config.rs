@@ -429,6 +429,9 @@ pub enum StartupError {
     /// The operating system refused to create the controller thread.
     #[error("cannot create the Sans controller thread: {0}")]
     ControllerThreadStart(#[source] io::Error),
+    /// The validated profile mapped to lift-axis values the lift axis refuses.
+    #[error("the Machine profile maps to lift-axis values the lift axis refuses: {0}")]
+    LiftAxisValues(#[source] sans_lift::LiftConfigError),
 }
 
 /// Resolve, load, and validate the global Machine profile without opening hardware.

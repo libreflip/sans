@@ -18,8 +18,8 @@ use sans_core::{
     CapturedFrame, ControllerHandle, ControllerIntent, ControllerMachine, ControllerSnapshot,
     CropGeometry, Led, MachineBoard, MachineEvent, MachineFactory, MachineScreen, OpenedBoard,
     PreparedMachineProfile, Relay, ScanReadiness, SetupBlocker, SetupDiagnostic, SetupState,
-    StopCause, StopVerdict,
 };
+use sans_lift::{StopCause, StopVerdict};
 use sans_odrive::fake_fibre::*;
 use sans_odrive::{FibreOpener, LinkPhase};
 use support::{recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS};
