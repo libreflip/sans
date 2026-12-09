@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use sans_camera::CapturePair;
 use sans_core::{
-    CapturePair, ControllerHandle, ControllerIntent, ControllerSnapshot, MachineScreen,
-    ScanReadiness, SetupState, StartupError,
+    ControllerHandle, ControllerIntent, ControllerSnapshot, MachineScreen, ScanReadiness,
+    SetupState, StartupError,
 };
 use sans_odrive::LinkPhase;
 

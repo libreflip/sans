@@ -35,8 +35,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use super::persist::{AttemptRecord, AttemptResult, SaveRequest};
 use super::workflow::ScanSession;
 use super::{CaptureStatus, Relay};
-use crate::camera::CapturePair;
 use crate::config::PickupProfile;
+use sans_camera::CapturePair;
 use sans_lift::{LiftFault, LiftOutcome, LiftRequest, PageTurnLeg, VacuumEvidence};
 
 /// The least wait from the `VACUUM OFF` acknowledgement to the Pressure baseline.
@@ -600,7 +600,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::{CameraRole, CapturedFrame, CropGeometry};
+    use sans_camera::{CameraRole, CapturedFrame, CropGeometry};
     use sans_lift::TouchdownHold;
 
     const BASELINE: f32 = 1000.0;

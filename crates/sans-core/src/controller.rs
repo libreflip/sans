@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 
+use sans_camera::{CapturePair, CapturePairError};
 use sans_lift::{
     AllOff, LiftAxis, LiftConfig, LiftEvent, LiftFault, LiftOutcome, LiftRejection, LiftRequest,
     OperationId, StopCause, StopStatus, StopVerdict, VacuumEvidence,
@@ -18,7 +19,6 @@ use sans_odrive::{
     LinkRunner, LinkStatus, LinkWriter, TelemetrySample, TelemetryValues,
 };
 
-use crate::camera::{CapturePair, CapturePairError};
 use crate::device_values::{lift_settings, link_settings};
 use crate::{prepare_machine_profile, PreparedMachineProfile, StartupError};
 
@@ -1719,7 +1719,7 @@ mod tests {
         capture_preview, CaptureStatus, ControllerClosed, ControllerSnapshot, LatestSnapshot,
         LiftAxisStatus, MachineScreen, RecvTimeoutError, ScanReadiness, TryRecvError,
     };
-    use crate::{CameraRole, CapturePair, CapturedFrame, CropGeometry};
+    use sans_camera::{CameraRole, CapturePair, CapturedFrame, CropGeometry};
 
     fn pair(value: u8) -> Arc<CapturePair> {
         let frame = |role| {

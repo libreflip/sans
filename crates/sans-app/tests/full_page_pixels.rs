@@ -2,7 +2,7 @@
 
 mod support;
 
-use sans_core::CameraRole;
+use sans_camera::CameraRole;
 use support::fixtures::{
     clamped_crop, landscape_full_frame, landscape_smaller_crop, portrait_full_frame,
     portrait_smaller_crop, rotated_crop, Fixture, FORBIDDEN,

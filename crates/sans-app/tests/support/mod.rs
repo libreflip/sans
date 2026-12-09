@@ -3,9 +3,6 @@
 #![allow(dead_code)]
 
 pub mod cameras;
-/// The core crate's snapshot waits and commissioned lift-axis profile.
-#[path = "../../../sans-core/tests/support/mod.rs"]
-pub mod core_support;
 pub mod fixtures;
 pub mod pixels;
 pub mod proofs;

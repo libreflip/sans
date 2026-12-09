@@ -1,8 +1,7 @@
 use std::{env, fs, path::PathBuf};
 
+use sans_core::test_support::VALID_PROFILE;
 use sans_core::{prepare_machine_profile, resolve_machine_profile_path, StartupError};
-
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
 
 #[test]
 fn missing_profile_creates_parseable_template_and_stops_startup() {

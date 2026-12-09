@@ -5,6 +5,7 @@ edition = "2021"
 version = "0.1.0"
 
 [dependencies]
+sans-camera = { path = "../sans-camera" }
 sans-core = { path = "../sans-core" }
 sans-lift = { path = "../sans-lift" }
 sans-monospace = { path = "../sans-monospace" }

@@ -1,36 +1,18 @@
-mod support;
-
-use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime};
 
-use sans_core::{
-    bootstrap, CameraCaptureError, CameraRole, CapturePairMachine, CaptureStatus, CapturedFrame,
-    ControllerIntent, ControllerMachine, CropGeometry, MachineFactory, MachineScreen,
-    PreparedMachineProfile, RoleCamera, SetupBlocker, SetupDiagnostic, SetupState,
+use sans_camera::scripted::{CaptureCount, ScriptedCamera, Step};
+use sans_camera::{
+    CameraCaptureError, CameraPair, CameraRole, CapturePair, CapturePairError, CapturedFrame,
+    CropGeometry,
 };
-
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
-
-#[derive(Clone)]
-struct ScriptedCamera {
-    role: CameraRole,
-    captures: Arc<Mutex<VecDeque<Result<CapturedFrame, CameraCaptureError>>>>,
-    calls: Arc<Mutex<usize>>,
-}
-
-impl RoleCamera for ScriptedCamera {
-    fn role(&self) -> CameraRole {
-        self.role
-    }
-
-    fn capture(&mut self) -> Result<CapturedFrame, CameraCaptureError> {
-        *self.calls.lock().unwrap() += 1;
-        self.captures.lock().unwrap().pop_front().unwrap()
-    }
-}
+use sans_core::test_support::{recv_until, VALID_PROFILE};
+use sans_core::{
+    bootstrap, CaptureStatus, ControllerIntent, ControllerMachine, MachineFactory, MachineScreen,
+    PreparedMachineProfile, SetupBlocker, SetupDiagnostic, SetupState,
+};
 
 struct FixtureFactory {
     left: ScriptedCamera,
@@ -39,14 +21,14 @@ struct FixtureFactory {
 }
 
 struct FixtureMachine {
-    cameras: CapturePairMachine,
+    cameras: CameraPair,
     release: mpsc::Receiver<()>,
 }
 
 impl ControllerMachine for FixtureMachine {
-    fn capture_pair(&mut self) -> Result<sans_core::CapturePair, sans_core::CapturePairError> {
+    fn capture_pair(&mut self) -> Result<CapturePair, CapturePairError> {
         self.release.recv_timeout(Duration::from_secs(1)).unwrap();
-        self.cameras.capture_pair()
+        self.cameras.capture()
     }
 }
 
@@ -61,7 +43,7 @@ impl MachineFactory for FixtureFactory {
         self,
         _profile: &PreparedMachineProfile,
     ) -> Result<(Self::Machine, Vec<SetupDiagnostic>), Vec<SetupBlocker>> {
-        CapturePairMachine::new(Box::new(self.left), Box::new(self.right))
+        CameraPair::new(Box::new(self.left), Box::new(self.right))
             .map(|cameras| {
                 (
                     FixtureMachine {
@@ -112,16 +94,16 @@ fn unrotated_frame(role: CameraRole, rotation_degrees: u16, crop: CropGeometry) 
 fn scripted_camera(
     role: CameraRole,
     captures: Vec<Result<CapturedFrame, CameraCaptureError>>,
-) -> (ScriptedCamera, Arc<Mutex<usize>>) {
-    let calls = Arc::new(Mutex::new(0));
-    (
-        ScriptedCamera {
-            role,
-            captures: Arc::new(Mutex::new(captures.into())),
-            calls: Arc::clone(&calls),
-        },
-        calls,
-    )
+) -> (ScriptedCamera, CaptureCount) {
+    let camera = ScriptedCamera::new(
+        role,
+        captures.into_iter().map(|capture| match capture {
+            Ok(frame) => Step::Frame(frame),
+            Err(error) => Step::Error(error),
+        }),
+    );
+    let calls = camera.calls();
+    (camera, calls)
 }
 
 fn start_controller(
@@ -153,7 +135,7 @@ fn start_controller(
 }
 
 fn expect_ready(controller: &sans_core::ControllerHandle) {
-    let ready = support::recv_until(controller, |_| true);
+    let ready = recv_until(controller, |_| true);
     assert!(matches!(
         ready.screen,
         MachineScreen::Setup(SetupState::Ready { ref diagnostics }) if diagnostics.is_empty()
@@ -166,14 +148,14 @@ fn capture_snapshots(
 ) -> (sans_core::ControllerSnapshot, sans_core::ControllerSnapshot) {
     controller.send(ControllerIntent::CapturePair).unwrap();
     // Lift-axis snapshots repeat the current screen; wait for the capture ones.
-    let capturing = support::recv_until(controller, |snapshot| {
+    let capturing = recv_until(controller, |snapshot| {
         matches!(
             snapshot.screen,
             MachineScreen::CapturePreview(ref preview) if preview.status == CaptureStatus::Capturing
         )
     });
     release.send(()).unwrap();
-    let captured = support::recv_until(controller, |snapshot| {
+    let captured = recv_until(controller, |snapshot| {
         !matches!(
             snapshot.screen,
             MachineScreen::CapturePreview(ref preview) if preview.status == CaptureStatus::Capturing
@@ -185,7 +167,7 @@ fn capture_snapshots(
 fn capture(
     controller: &sans_core::ControllerHandle,
     release: &mpsc::Sender<()>,
-) -> Arc<sans_core::CapturePair> {
+) -> Arc<CapturePair> {
     let (_, captured) = capture_snapshots(controller, release);
     match captured.screen {
         MachineScreen::CapturePreview(preview) => {
@@ -218,8 +200,8 @@ fn controller_retries_only_the_failed_camera_and_publishes_one_complete_pair() {
 
     assert_eq!(pair.left, left_frame);
     assert_eq!(pair.right, right_frame);
-    assert_eq!(*left_calls.lock().unwrap(), 1);
-    assert_eq!(*right_calls.lock().unwrap(), 2);
+    assert_eq!(left_calls.get(), 1);
+    assert_eq!(right_calls.get(), 2);
 }
 
 #[test]
@@ -261,8 +243,8 @@ fn exhausted_retry_blocks_capture_and_retains_the_previous_complete_pair() {
             if matches!(preview.status, CaptureStatus::Blocked { .. })
                 && preview.latest_complete_pair.as_deref() == Some(expected_pair.as_ref())
     ));
-    assert_eq!(*left_calls.lock().unwrap(), 2);
-    assert_eq!(*right_calls.lock().unwrap(), 3);
+    assert_eq!(left_calls.get(), 2);
+    assert_eq!(right_calls.get(), 3);
 }
 
 #[test]
@@ -340,8 +322,8 @@ fn frame_tagged_for_the_wrong_camera_role_blocks_the_entire_pair() {
                 if reason.contains("Left Camera profile mismatch: adapter returned a Right frame"))
                 && preview.latest_complete_pair.is_none()
     ));
-    assert_eq!(*left_calls.lock().unwrap(), 1);
-    assert_eq!(*right_calls.lock().unwrap(), 1);
+    assert_eq!(left_calls.get(), 1);
+    assert_eq!(right_calls.get(), 1);
 }
 
 #[test]
@@ -406,6 +388,6 @@ fn empty_post_rotation_crop_blocks_the_entire_pair() {
                 if reason.contains("crop") && reason.contains("empty"))
                 && preview.latest_complete_pair.is_none()
     ));
-    assert_eq!(*left_calls.lock().unwrap(), 1);
-    assert_eq!(*right_calls.lock().unwrap(), 1);
+    assert_eq!(left_calls.get(), 1);
+    assert_eq!(right_calls.get(), 1);
 }
