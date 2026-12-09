@@ -7,9 +7,8 @@
 use std::time::Duration;
 
 use eframe::egui;
-use sans_core::{
-    ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanView, StopStatus,
-};
+use sans_core::{ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanView};
+use sans_lift::StopStatus;
 
 use crate::preview::{render_four_views, PreviewTextures};
 use crate::screen::{self, Header};

@@ -8,9 +8,8 @@
 use std::time::Duration;
 
 use eframe::egui;
-use sans_core::{
-    ControllerClosed, ControllerHandle, ControllerIntent, StopCause, StopStatus, StopVerdict,
-};
+use sans_core::{ControllerClosed, ControllerHandle, ControllerIntent};
+use sans_lift::{StopCause, StopStatus, StopVerdict};
 
 use crate::screen::{self, Header};
 

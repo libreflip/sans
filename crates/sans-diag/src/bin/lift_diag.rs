@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use evidence::{Evidence, ObservedOpener};
 use policy::{Command, Diagnostic, HELP};
-use sans_core::{link_settings, prepare_machine_profile, StopCause, StopVerdict};
+use sans_core::{lift_settings, link_settings, prepare_machine_profile};
+use sans_lift::{LiftConfig, StopCause, StopVerdict};
 use sans_monospace::{MonospaceClient, MonospaceEventKind};
-use sans_odrive::{spawn_link, LinkConfig, LinkEvent, LinkHandle, UsbFibreOpener};
+use sans_odrive::{spawn_link, LinkConfig, LinkEvent, UsbFibreOpener};
 
 const CURRENT_PRINT_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -35,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prepared = prepare_machine_profile(Some(&args.config))?;
     let profile = prepared.profile();
     let config = LinkConfig::new(link_settings(profile))?;
+    let lift_config = LiftConfig::new(lift_settings(profile))?;
     if profile.odrive.lift_axis.is_none() {
         return Err("commissioning needs explicit candidate [odrive.lift_axis] values".into());
     }
@@ -77,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     );
     let (events, inbox) = mpsc::channel::<LinkEvent>();
-    let (handle, runner) = spawn_link(
+    let (_handle, link_writer, runner) = spawn_link(
         config,
         Box::new(ObservedOpener {
             inner: Box::new(UsbFibreOpener),
@@ -122,14 +124,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = urgent_tx.send((Instant::now(), Command::Quit));
     });
 
-    let mut diagnostic = Diagnostic::new(profile);
+    let submissions = log.clone();
+    let link_writer = link_writer.inspect(move |submission, ticket| {
+        submissions.record(
+            Instant::now(),
+            "submit",
+            format!(
+                "{:?} {:?} ticket={:?}",
+                submission.command,
+                submission.priority,
+                ticket.ok()
+            ),
+        );
+    });
+    let mut diagnostic = Diagnostic::new(lift_config, link_writer);
     let mut closing = None;
     let mut failed = false;
     let mut board_lost = false;
     let mut shown = diagnostic.status(Instant::now());
     let mut last_current_print = None;
     loop {
-        let mut link = link_port(&handle, &log);
         let mut relays = |within| {
             let at = Instant::now();
             log.record(
@@ -160,7 +174,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             diagnostic.halt(
                 Instant::now(),
                 StopCause::Uncertain("evidence logging failed or overflowed".into()),
-                &mut link,
                 &mut relays,
             );
         }
@@ -172,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 log.record(Instant::now(), "rejected", "shutdown in progress");
             } else {
-                let result = diagnostic.command(Instant::now(), command, &mut link, &mut relays);
+                let result = diagnostic.command(Instant::now(), command, &mut relays);
                 log.record(
                     Instant::now(),
                     "command_result",
@@ -198,7 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
-            settle(&mut diagnostic, &log, &mut relays);
+            log_events(&mut diagnostic, &log);
         }
         for _ in 0..16 {
             let Ok(event) = board_events.try_recv() else {
@@ -209,16 +222,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 MonospaceEventKind::ButtonPressed => diagnostic.halt(
                     Instant::now(),
                     StopCause::Requested("physical button".into()),
-                    &mut link,
                     &mut relays,
                 ),
                 MonospaceEventKind::Fault(_) | MonospaceEventKind::Disconnected if !board_lost => {
                     board_lost = true;
-                    diagnostic.board_lost(Instant::now(), &mut link, &mut relays);
+                    diagnostic.board_lost(Instant::now(), &mut relays);
                 }
                 _ => {}
             }
-            settle(&mut diagnostic, &log, &mut relays);
+            log_events(&mut diagnostic, &log);
         }
         // A single event per turn bounds input latency even during discovery.
         let wait = diagnostic
@@ -238,7 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         log.record(at, "command_result", format!("{event:?}"))
                     }
                 }
-                diagnostic.link_event(at, &event, &mut link);
+                diagnostic.link_event(at, &event, &mut relays);
                 if let LinkEvent::Telemetry(sample) = &event {
                     let armed = sample.epoch() == diagnostic.status(Instant::now()).0.epoch
                         && sample
@@ -253,7 +265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         last_current_print = Some(at);
                     }
                 }
-                settle(&mut diagnostic, &log, &mut relays);
+                log_events(&mut diagnostic, &log);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) if closing.is_none() => {
                 failed = true;
@@ -262,14 +274,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 diagnostic.halt(
                     Instant::now(),
                     StopCause::LinkLost("ODrive event stream closed".into()),
-                    &mut link,
                     &mut relays,
                 );
             }
             _ => {}
         }
-        diagnostic.poll(Instant::now(), &mut link);
-        settle(&mut diagnostic, &log, &mut relays);
+        diagnostic.poll(Instant::now(), &mut relays);
+        log_events(&mut diagnostic, &log);
         let status = diagnostic.status(Instant::now());
         if status != shown {
             log.record(Instant::now(), "status", format!("{status:?}"));
@@ -312,24 +323,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn link_port<'a>(
-    handle: &'a LinkHandle,
-    log: &'a Evidence,
-) -> impl FnMut(sans_odrive::LinkCommand, sans_odrive::Priority) -> Option<sans_odrive::Ticket> + 'a
-{
-    move |command, priority| {
-        let ticket = handle.submit(command, priority).ok();
-        log.record(
-            Instant::now(),
-            "submit",
-            format!("{command:?} {priority:?} ticket={ticket:?}"),
-        );
-        ticket
-    }
-}
-
-fn settle(diagnostic: &mut Diagnostic, log: &Evidence, relays: &mut sans_core::Relays<'_>) {
-    for event in diagnostic.settle(Instant::now(), relays) {
+fn log_events(diagnostic: &mut Diagnostic, log: &Evidence) {
+    for event in diagnostic.take_events() {
         log.record(Instant::now(), "outcome", format!("{event:?}"));
     }
 }

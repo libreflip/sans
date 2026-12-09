@@ -125,7 +125,7 @@ pub enum LinkCommand {
     /// Write `motor.config.current_lim`; confirmed when it reads back the
     /// written value. Accepted only on a verified, unfaulted, commissioned
     /// link, for a finite positive value; any other value is rejected, never
-    /// clamped. The lift module keeps it at most the ODrive's own limit read
+    /// clamped. The lift axis keeps it at most the ODrive's own limit read
     /// at connection. Not an energizing write.
     SetCurrentLimit {
         /// Motor current limit in amps.

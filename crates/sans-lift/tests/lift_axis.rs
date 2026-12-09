@@ -1,48 +1,41 @@
-//! Lift-operations seam: requests, link events and time in; link commands and
-//! typed events out.
+//! Lift-axis seam: requests, link events, `ALL OFF` replies and time in;
+//! link commands and one ordered event queue out.
 //!
-//! `LiftOperations` runs against the real link engine and the fake Fibre
-//! board. Time is a parameter, so there are no threads, sleeps or clock fake.
-//! Tests script the board's position, velocity, current, state and errors.
-//! These are fake-backed host results against upstream semantics, not
-//! hardware evidence.
+//! `LiftAxis` runs against the real link engine and the fake Fibre board.
+//! Its writer queues each submission, and the rig forwards them to the
+//! engine after every call. Time is a parameter, so there are no threads,
+//! sleeps or clock fake. Tests script the board's position, velocity,
+//! current, state and errors, and the Monospace `ALL OFF` replies. These are
+//! fake-backed host results against upstream semantics, not hardware
+//! evidence.
 
-mod support;
-
-use std::fs;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use sans_core::{
-    link_settings, prepare_machine_profile, LiftDirection, LiftEvent, LiftFault, LiftOperations,
-    LiftOutcome, LiftRejection, LiftRequest, OperationId, PageTurnLeg, StopCause, StopControl,
-    StopEvidence, StopVerdict, TouchdownHold, VacuumEvidence,
+use sans_lift::fixture::LIFT_AXIS;
+use sans_lift::{
+    AxisSettings, ClearRefused, LiftAxis, LiftConfig, LiftEvent, LiftFault, LiftOutcome,
+    LiftRejection, LiftRequest, LiftSettings, LiftStatus, OperationId, PageTurnLeg, StopCause,
+    StopEvidence, StopStatus, StopVerdict, TouchdownHold, VacuumEvidence,
 };
 use sans_odrive::fake_fibre::*;
-use sans_odrive::{LinkCommand, LinkConfig, LinkEngine, LinkEvent, Priority, Ticket};
+use sans_odrive::{
+    AxisDirection, LinkClosed, LinkCommand, LinkConfig, LinkEngine, LinkEvent, LinkSettings,
+    LinkWriter, Priority, Submission, Ticket,
+};
 
 use LiftRequest::{Arm, Home, MoveTo, PageTurnLeg as Leg, Touchdown};
 use VacuumEvidence::{ConfirmedOff as Off, NotConfirmedOff as Unknown};
 
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
-const LIFT_AXIS: &str = r#"
-[odrive.lift_axis]
-direction = "normal"
-mm_per_turn = 8.0
-travel_minimum_mm = -300.0
-travel_maximum_mm = 0.0
-position_tolerance_mm = 0.5
-stationary_velocity_mm_s = 0.2
-move_timeout_ms = 2000
-home_timeout_ms = 3000
-cancel_timeout_ms = 1000
-touchdown_grace_ms = 100
-touchdown_dwell_ms = 100
-touchdown_no_progress_mm = 1.0
-touchdown_saturation_percent = 90.0
-touchdown_hold_depth_mm = 2.0
-"#;
 /// Test press current, below the fake board's 4.8 A limit.
 const PRESS_A: f32 = 2.0;
+
+/// The fixture lift axis with one change to its commissioned axis.
+fn with_axis(edit: impl FnOnce(&mut AxisSettings)) -> LiftSettings {
+    let mut settings = LIFT_AXIS;
+    edit(settings.axis.as_mut().unwrap());
+    settings
+}
 
 fn touchdown(press_current_a: f32, velocity_limit_mm_s: Option<f32>) -> LiftRequest {
     Touchdown {
@@ -63,17 +56,23 @@ const LIFT_AWAY_WRITES: &[u16] = &[
     INPUT_POS,
 ];
 
+/// Tickets for link-only submissions that bypass the lift axis.
+const LINK_ONLY_TICKETS: u64 = 1_000_000;
+
 struct Rig {
     engine: LinkEngine,
     board: FakeFibre,
-    ops: LiftOperations,
-    control: StopControl,
+    lift: LiftAxis,
+    /// What the lift axis's writer queued; `None` once the link is closed.
+    submissions: Option<Receiver<Submission>>,
     /// The next `ALL OFF` replies; `Ok` once the script runs out.
     relay_replies: Vec<Result<(), String>>,
     /// The wait each `ALL OFF` was given.
     relay_calls: Vec<Duration>,
     now: Instant,
+    /// The latest ticket the lift axis submitted.
     tickets: u64,
+    link_only_tickets: u64,
     sign: f32,
     /// Every packet transmitted, with its urgent flag.
     wire: Vec<(bool, Received)>,
@@ -81,44 +80,54 @@ struct Rig {
     events: Vec<LiftEvent>,
 }
 
-/// The submission port: allocates tickets and submits to the engine.
-fn port<'a>(
-    engine: &'a mut LinkEngine,
-    tickets: &'a mut u64,
-    now: Instant,
-) -> impl FnMut(LinkCommand, Priority) -> Option<Ticket> + 'a {
-    move |command, priority| {
-        *tickets += 1;
-        engine.submit(now, Ticket(*tickets), command, priority);
-        Some(Ticket(*tickets))
-    }
+/// Call one `LiftAxis` entry with the scripted `ALL OFF` port, then forward
+/// its submissions and collect its events.
+macro_rules! call {
+    ($rig:expr, |$lift:ident, $now:ident, $all_off:ident| $body:expr) => {{
+        let rig: &mut Rig = $rig;
+        let $now = rig.now;
+        let result = {
+            let mut port = relays(&mut rig.relay_calls, &mut rig.relay_replies);
+            let $all_off: &mut sans_lift::AllOff<'_> = &mut port;
+            let $lift = &mut rig.lift;
+            $body
+        };
+        rig.forward();
+        result
+    }};
 }
 
 impl Rig {
-    fn new(lift_axis: &str) -> Self {
-        Self::with_profile(&format!("{VALID_PROFILE}{lift_axis}"))
-    }
-
-    /// A rig for a whole Machine profile.
-    fn with_profile(profile: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("sans.toml");
-        fs::write(&path, profile).unwrap();
-        let prepared = prepare_machine_profile(Some(&path)).unwrap();
-        let profile = prepared.profile();
-        let sign = match profile.odrive.lift_axis.as_ref().unwrap().direction {
-            LiftDirection::Normal => 1.0,
-            LiftDirection::Reversed => -1.0,
+    fn new(settings: LiftSettings) -> Self {
+        let geometry = settings.axis.as_ref().map(|axis| axis.geometry.clone());
+        let sign = match geometry.as_ref().map(|geometry| geometry.direction) {
+            Some(AxisDirection::Reversed) => -1.0,
+            _ => 1.0,
         };
+        let link = LinkConfig::new(LinkSettings {
+            usb_serial: "316536713335".into(),
+            axis: settings.board_axis,
+            poll_interval: Duration::from_millis(20),
+            telemetry_max_age: settings.telemetry_max_age,
+            request_deadline: Duration::from_millis(100),
+            urgent_deadline: settings.urgent_deadline,
+            gate_deadline: Duration::from_millis(5000),
+            geometry,
+        })
+        .unwrap();
+        let (sender, submissions) = mpsc::channel();
+        let writer =
+            LinkWriter::new(move |submission| sender.send(submission).map_err(|_| LinkClosed));
         let mut rig = Self {
-            engine: LinkEngine::new(LinkConfig::new(link_settings(profile)).unwrap(), 0x1234),
+            engine: LinkEngine::new(link, 0x1234),
             board: FakeFibre::compatible(),
-            ops: LiftOperations::new(profile),
-            control: StopControl::new(profile),
+            lift: LiftAxis::new(LiftConfig::new(settings).unwrap(), writer),
+            submissions: Some(submissions),
             relay_replies: Vec::new(),
             relay_calls: Vec::new(),
             now: Instant::now(),
             tickets: 0,
+            link_only_tickets: LINK_ONLY_TICKETS,
             sign,
             wire: Vec::new(),
             link_events: Vec::new(),
@@ -137,6 +146,29 @@ impl Rig {
         self.run_for(5);
     }
 
+    /// Close the lift axis's writer, as a stopped link runner does.
+    fn close_writer(&mut self) {
+        self.submissions = None;
+    }
+
+    /// Forward the lift axis's submissions to the engine and collect its events.
+    fn forward(&mut self) {
+        if let Some(submissions) = &self.submissions {
+            while let Ok(submission) = submissions.try_recv() {
+                self.tickets = submission.ticket.0;
+                self.engine.submit(
+                    self.now,
+                    submission.ticket,
+                    submission.command,
+                    submission.priority,
+                );
+            }
+        }
+        while let Some(event) = self.lift.take_event() {
+            self.events.push(event);
+        }
+    }
+
     /// Exchange packets with the board and feed link events until quiet.
     fn settle(&mut self) {
         for _ in 0..50_000 {
@@ -144,15 +176,10 @@ impl Rig {
             let mut fed = false;
             while let Some(event) = self.engine.take_event() {
                 fed = true;
-                let mut link = port(&mut self.engine, &mut self.tickets, self.now);
-                self.ops.handle_link_event(self.now, &event, &mut link);
+                call!(self, |lift, now, all_off| lift
+                    .handle_link_event(now, &event, all_off));
                 self.link_events.push((self.now, event));
             }
-            while let Some(event) = self.ops.take_event() {
-                self.control.note(&event);
-                self.events.push(event);
-            }
-            self.observe();
             if replies.is_empty() && !fed {
                 return;
             }
@@ -163,7 +190,7 @@ impl Rig {
         panic!("the rig kept exchanging without time passing");
     }
 
-    /// Exchange a batch of packets without consuming policy events.
+    /// Exchange a batch of packets without feeding the lift axis.
     fn exchange_packets(&mut self) -> Vec<Vec<u8>> {
         let mut replies = Vec::new();
         while let Some(transmit) = self.engine.take_transmit() {
@@ -177,7 +204,7 @@ impl Rig {
         replies
     }
 
-    /// Isolate adapter failure handling from the lift's automatic Stop response.
+    /// Isolate adapter failure handling from the lift axis's automatic Stop response.
     fn settle_link_only(&mut self) {
         for _ in 0..50_000 {
             let replies = self.exchange_packets();
@@ -191,8 +218,12 @@ impl Rig {
         panic!("the link kept exchanging without time passing");
     }
 
+    /// Submit straight to the engine, bypassing the lift axis, to test the link alone.
     fn submit_link_only(&mut self, command: LinkCommand, priority: Priority) -> Ticket {
-        port(&mut self.engine, &mut self.tickets, self.now)(command, priority).unwrap()
+        self.link_only_tickets += 1;
+        let ticket = Ticket(self.link_only_tickets);
+        self.engine.submit(self.now, ticket, command, priority);
+        ticket
     }
 
     fn link_results(&mut self, ticket: Ticket) -> Vec<sans_odrive::CommandResult> {
@@ -212,34 +243,30 @@ impl Rig {
         results
     }
 
-    fn observe(&mut self) {
-        let (calls, replies) = (&mut self.relay_calls, &mut self.relay_replies);
-        let mut relays = relays(calls, replies);
-        self.control.observe(self.now, &self.ops, &mut relays);
-    }
-
-    /// A cross-board Stop through `StopControl`.
-    fn machine_stop(&mut self) {
-        let (calls, replies) = (&mut self.relay_calls, &mut self.relay_replies);
-        let mut relays = relays(calls, replies);
-        let mut link = port(&mut self.engine, &mut self.tickets, self.now);
+    /// A cross-board Stop.
+    fn stop(&mut self) {
         let cause = StopCause::Requested("touchscreen".into());
-        self.control
-            .stop(self.now, cause, &mut self.ops, &mut link, &mut relays);
-        drop((link, relays));
+        call!(self, |lift, now, all_off| lift.stop(now, cause, all_off));
         self.settle();
     }
 
-    fn clear_stop(&mut self) -> Result<OperationId, sans_core::ClearRefused> {
-        let mut link = port(&mut self.engine, &mut self.tickets, self.now);
-        let result = self.control.clear(self.now, &mut self.ops, &mut link);
-        drop(link);
+    fn clear_stop(&mut self) -> Result<OperationId, ClearRefused> {
+        let result = call!(self, |lift, now, all_off| lift.clear_stop(now, all_off));
         self.settle();
         result
     }
 
+    fn restore_board_limits(&mut self) -> bool {
+        call!(self, |lift, now, all_off| lift
+            .restore_board_limits(now, all_off))
+    }
+
+    fn status(&self) -> LiftStatus {
+        self.lift.status(self.now)
+    }
+
     fn verdict(&self) -> Option<StopVerdict> {
-        self.control.status().map(|status| status.verdict)
+        self.lift.stop_status().map(|status| status.verdict)
     }
 
     fn run_for(&mut self, ms: u64) {
@@ -247,10 +274,7 @@ impl Rig {
             self.now += Duration::from_millis(1);
             self.engine.poll(self.now);
             self.settle();
-            self.ops.poll(
-                self.now,
-                &mut port(&mut self.engine, &mut self.tickets, self.now),
-            );
+            call!(self, |lift, now, all_off| lift.poll(now, all_off));
             self.settle();
         }
     }
@@ -271,40 +295,20 @@ impl Rig {
         request: LiftRequest,
         vacuum: VacuumEvidence,
     ) -> Result<OperationId, LiftRejection> {
-        let mut link = port(&mut self.engine, &mut self.tickets, self.now);
-        let result = self.ops.start(self.now, request, vacuum, &mut link);
-        drop(link);
+        let result = call!(self, |lift, now, all_off| lift
+            .start(now, request, vacuum, all_off));
         self.settle();
         result
     }
 
     fn cancel(&mut self, id: OperationId) {
-        let mut link = port(&mut self.engine, &mut self.tickets, self.now);
-        self.ops.cancel(self.now, id, &mut link);
-        drop(link);
+        call!(self, |lift, now, all_off| lift.cancel(now, id, all_off));
         self.settle();
-    }
-
-    fn stop(&mut self) {
-        let mut link = port(&mut self.engine, &mut self.tickets, self.now);
-        self.ops
-            .stop(StopCause::Requested("test".into()), &mut link);
-        drop(link);
-        self.settle();
-    }
-
-    fn clear_fault(&mut self) -> Result<OperationId, LiftRejection> {
-        let mut link = port(&mut self.engine, &mut self.tickets, self.now);
-        let result = self.ops.clear_fault(self.now, &mut link);
-        drop(link);
-        self.settle();
-        result
     }
 
     fn feed(&mut self, event: LinkEvent) {
-        let mut link = port(&mut self.engine, &mut self.tickets, self.now);
-        self.ops.handle_link_event(self.now, &event, &mut link);
-        drop(link);
+        call!(self, |lift, now, all_off| lift
+            .handle_link_event(now, &event, all_off));
         self.settle();
     }
 
@@ -340,6 +344,20 @@ impl Rig {
         let finishes = self.finishes(id);
         assert!(finishes.len() <= 1, "{finishes:?}");
         finishes.into_iter().next()
+    }
+
+    /// Every Stop change reported, as (previous, current) verdicts.
+    fn stop_changes(&self) -> Vec<(Option<StopVerdict>, Option<StopVerdict>)> {
+        let verdict = |status: &Option<StopStatus>| status.as_ref().map(|s| s.verdict.clone());
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                LiftEvent::StopChanged { previous, current } => {
+                    Some((verdict(previous), verdict(current)))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Every `input_pos` write, in millimetres.
@@ -415,7 +433,7 @@ fn homed() -> Rig {
     homed_with(LIFT_AXIS)
 }
 
-fn homed_with(lift_axis: &str) -> Rig {
+fn homed_with(lift_axis: LiftSettings) -> Rig {
     let mut rig = Rig::new(lift_axis);
     home(&mut rig);
     rig
@@ -440,7 +458,7 @@ fn armed() -> Rig {
     armed_with(LIFT_AXIS)
 }
 
-fn armed_with(lift_axis: &str) -> Rig {
+fn armed_with(lift_axis: LiftSettings) -> Rig {
     let mut rig = homed_with(lift_axis);
     arm(&mut rig);
     rig
@@ -484,7 +502,7 @@ fn lifted_away() -> Rig {
         .unwrap();
     arrive(&mut rig);
     assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
-    assert_eq!(rig.ops.status(rig.now).live_hold_mm, None);
+    assert_eq!(rig.status().live_hold_mm, None);
     rig
 }
 
@@ -522,7 +540,7 @@ fn stale_and_redelivered_results_and_samples_change_nothing() {
     rig.board.fault_next(INPUT_POS, ReplyFault::Hold);
     let id = rig.start(MoveTo { position_mm: -50.0 }, Off).unwrap();
     let move_ticket = Ticket(rig.tickets);
-    let epoch = rig.ops.status(rig.now).epoch;
+    let epoch = rig.status().epoch;
     let refused = |ticket, epoch| LinkEvent::CommandResult {
         ticket,
         epoch,
@@ -544,7 +562,7 @@ fn stale_and_redelivered_results_and_samples_change_nothing() {
     arrive(&mut rig);
     assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
 
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     let replay: Vec<_> = rig.link_events[mark..]
         .iter()
         .map(|(_, event)| event.clone())
@@ -553,7 +571,7 @@ fn stale_and_redelivered_results_and_samples_change_nothing() {
         rig.feed(event);
     }
     assert_eq!(rig.finishes(id).len(), 1);
-    assert_eq!(rig.ops.status(rig.now), status);
+    assert_eq!(rig.status(), status);
 }
 
 // ----- 2. Home ------------------------------------------------------------------
@@ -561,7 +579,7 @@ fn stale_and_redelivered_results_and_samples_change_nothing() {
 #[test]
 fn home_success_grants_trust_and_leaves_the_axis_idle() {
     let mut rig = Rig::new(LIFT_AXIS);
-    assert!(!rig.ops.status(rig.now).position_trusted);
+    assert!(!rig.status().position_trusted);
 
     let id = rig.start(Home, Unknown).unwrap();
     rig.run_for(5);
@@ -572,7 +590,7 @@ fn home_success_grants_trust_and_leaves_the_axis_idle() {
     rig.run_for(25);
 
     assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
-    assert!(rig.ops.status(rig.now).position_trusted);
+    assert!(rig.status().position_trusted);
     assert_eq!(rig.board.requested_states(), vec![1, 11], "Home never arms");
 }
 
@@ -591,7 +609,7 @@ fn home_waits_for_the_axis_to_settle_wherever_it_comes_to_rest() {
     rig.axis(0.9, 0.0, 0.0);
     rig.run_for(25);
     assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
-    assert!(rig.ops.status(rig.now).position_trusted);
+    assert!(rig.status().position_trusted);
 }
 
 #[test]
@@ -619,7 +637,7 @@ fn idle_without_clean_evidence_is_home_failed() {
             "{:?}",
             rig.outcome(id)
         );
-        let status = rig.ops.status(rig.now);
+        let status = rig.status();
         assert_eq!(status.latch, None);
         assert_eq!(
             status.position_trusted, expects_trust,
@@ -650,7 +668,7 @@ fn cancelled_home_uses_the_boards_fresh_homed_report_after_stationary_idle() {
         rig.outcome(id),
         Some(LiftOutcome::Cancelled { position_mm: -4.0 })
     );
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     assert!(status.position_trusted);
     assert_eq!(status.latch, None);
 
@@ -674,7 +692,7 @@ fn home_timeout_becomes_stop() {
         "{:?}",
         rig.outcome(id)
     );
-    assert!(rig.ops.status(rig.now).latch.is_some());
+    assert!(rig.status().latch.is_some());
     assert_eq!(rig.board.requested_states().last(), Some(&1));
 }
 
@@ -847,7 +865,7 @@ fn routine_cancel_stops_armed_with_no_idle_write_and_accepts_a_retry() {
         Some(LiftOutcome::Cancelled { position_mm: -41.5 })
     );
     assert_eq!(rig.board.requested_states(), vec![1, 11, 8]);
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     assert_eq!(status.latch, None);
     assert!(status.position_trusted);
     assert!(rig
@@ -925,7 +943,7 @@ fn explicit_disarm_during_motion_is_busy_and_stop_still_preempts() {
         Err(LiftRejection::Busy)
     );
     assert_eq!(rig.board.writes.len(), mark);
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
     assert!(matches!(
         rig.outcome(move_id),
@@ -939,8 +957,8 @@ fn explicit_disarm_keeps_native_position_trust_and_waits_for_stationary_evidence
     let mut rig = armed();
     rig.board.fault_next(CURRENT_STATE, ReplyFault::Hold);
     let id = rig.start(LiftRequest::Disarm, Unknown).unwrap();
-    assert!(rig.ops.status(rig.now).position_trusted);
-    assert_eq!(rig.ops.status(rig.now).latch, None);
+    assert!(rig.status().position_trusted);
+    assert_eq!(rig.status().latch, None);
     rig.run_for(25);
     assert_eq!(
         rig.outcome(id),
@@ -959,11 +977,7 @@ fn explicit_disarm_keeps_native_position_trust_and_waits_for_stationary_evidence
     rig.run_for(25);
     assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
     assert_eq!(rig.board.requested_states(), vec![1, 11, 8, 1]);
-    assert_eq!(
-        rig.ops.status(rig.now).latch,
-        None,
-        "Disarm does not latch Stop"
-    );
+    assert_eq!(rig.status().latch, None, "Disarm does not latch Stop");
     arm(&mut rig);
     rig.start(MoveTo { position_mm: -10.0 }, Off).unwrap();
     assert_eq!(rig.board.requested_states(), vec![1, 11, 8, 1, 8]);
@@ -977,21 +991,20 @@ fn stop_latches_but_native_homed_recovery_is_clear_then_arm() {
     let (urgent, request) = rig.last_write();
     assert!(*urgent);
     assert_eq!(request.endpoint, REQUESTED_STATE);
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     assert!(status.latch.is_some());
     assert!(status.position_trusted);
     assert_eq!(status.touchdown_mm, None);
     assert_eq!(status.stop_evidence, Some(StopEvidence::Pending));
     rig.run_for(25);
-    assert_eq!(
-        rig.ops.status(rig.now).stop_evidence,
-        Some(StopEvidence::Stationary)
-    );
+    assert_eq!(rig.status().stop_evidence, Some(StopEvidence::Stationary));
     assert_eq!(rig.start(Arm, Off), Err(LiftRejection::Latched));
     assert_eq!(rig.start(Home, Off), Err(LiftRejection::Latched));
 
+    assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
+
     let states = rig.board.requested_states().len();
-    let clear = rig.clear_fault().unwrap();
+    let clear = rig.clear_stop().unwrap();
     rig.run_for(50);
     assert_eq!(rig.outcome(clear), Some(LiftOutcome::Completed(None)));
     assert_eq!(rig.board.writes_to(CLEAR_ERRORS).len(), 1);
@@ -1000,7 +1013,7 @@ fn stop_latches_but_native_homed_recovery_is_clear_then_arm() {
         states,
         "clear never arms"
     );
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     assert_eq!(status.latch, None);
     assert!(status.position_trusted);
     let idle_move = rig.start(MoveTo { position_mm: -10.0 }, Off).unwrap();
@@ -1037,7 +1050,7 @@ fn reconnect_mid_operation_gives_one_fault_and_no_writes_beyond_the_gate() {
         Some(LiftOutcome::Fault(LiftFault::Stopped(_)))
     ));
     assert_eq!(rig.write_order_since(mark), vec![REQUESTED_STATE]);
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     assert_eq!(status.epoch, 2);
     assert!(status.position_trusted);
     assert_eq!(status.stop_evidence, Some(StopEvidence::Unconfirmed));
@@ -1103,7 +1116,7 @@ fn touchdown_descends_negative_and_lift_away_returns_toward_zero() {
     rig.trajectory_done();
     rig.run_for(25);
     assert_eq!(rig.outcome(lift), Some(LiftOutcome::Completed(None)));
-    assert_eq!(rig.ops.status(rig.now).live_hold_mm, None);
+    assert_eq!(rig.status().live_hold_mm, None);
 }
 
 #[test]
@@ -1152,7 +1165,7 @@ fn touchdown_rejects_invalid_or_excessive_requested_current_without_writes() {
                 | LiftRejection::PressAboveBoardLimit { .. })
         ));
         assert_eq!(rig.board.writes.len(), writes);
-        assert!(rig.ops.status(rig.now).active.is_none());
+        assert!(rig.status().active.is_none());
     }
 }
 
@@ -1210,7 +1223,7 @@ fn touchdown_detects_contact_after_grace_and_records_only_once_settled() {
     rig.axis(-200.4, 0.0, -1.9);
     rig.run_for(90);
     assert_eq!(rig.outcome(id), None);
-    assert_eq!(rig.ops.status(rig.now).touchdown_mm, None);
+    assert_eq!(rig.status().touchdown_mm, None);
     rig.run_for(30);
     assert_eq!(
         rig.outcome(id),
@@ -1220,7 +1233,7 @@ fn touchdown_detects_contact_after_grace_and_records_only_once_settled() {
             hold_limit_mm: -202.0,
         })))
     );
-    assert_eq!(rig.ops.status(rig.now).touchdown_mm, Some(-200.4));
+    assert_eq!(rig.status().touchdown_mm, Some(-200.4));
 }
 
 #[test]
@@ -1240,7 +1253,7 @@ fn hold_that_reaches_its_target_unresisted_is_contact_not_held() {
         rig.outcome(id),
         Some(LiftOutcome::Fault(LiftFault::ContactNotHeld))
     );
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     assert_eq!(status.touchdown_mm, None);
     assert_eq!(status.latch, None);
     assert_eq!(rig.board.requested_states(), vec![1, 11, 8], "still armed");
@@ -1287,15 +1300,15 @@ fn touchdown_ends_in_typed_faults_at_its_bounds() {
         (slow, timed_out, TimedOut),
     ] {
         assert_eq!(rig.outcome(id), Some(LiftOutcome::Fault(fault)));
-        assert_eq!(rig.ops.status(rig.now).latch, None);
+        assert_eq!(rig.status().latch, None);
         assert_eq!(rig.board.requested_states(), vec![1, 11, 8]);
     }
 }
 
 #[test]
 fn contact_too_close_to_travel_for_a_hold_target_is_never_clamped() {
-    let lift_axis = LIFT_AXIS.replace("travel_maximum_mm = 0.0", "travel_maximum_mm = -20.0");
-    let mut rig = armed_with(&lift_axis);
+    let lift_axis = with_axis(|axis| axis.geometry.travel_maximum_mm = -20.0);
+    let mut rig = armed_with(lift_axis.clone());
 
     let request = touchdown(PRESS_A, None);
     let id = rig.start(request, Off).unwrap();
@@ -1315,12 +1328,12 @@ fn contact_too_close_to_travel_for_a_hold_target_is_never_clamped() {
 #[test]
 fn a_touchdown_may_start_above_the_travel_maximum_but_never_rises_past_its_start() {
     // Home is 0 mm, above this profile's -20 mm travel maximum.
-    let lift_axis = LIFT_AXIS.replace("travel_maximum_mm = 0.0", "travel_maximum_mm = -20.0");
-    let mut rig = armed_with(&lift_axis);
+    let lift_axis = with_axis(|axis| axis.geometry.travel_maximum_mm = -20.0);
+    let mut rig = armed_with(lift_axis.clone());
     let id = rig.start(touchdown(PRESS_A, None), Off).unwrap();
     rig.axis(-5.0, -5.0, -PRESS_A);
     rig.run_for(150);
-    assert_eq!(rig.ops.status(rig.now).latch, None);
+    assert_eq!(rig.status().latch, None);
     rig.axis(-200.0, 0.0, -PRESS_A);
     rig.run_for(150);
     rig.axis(-200.4, 0.0, -1.9);
@@ -1331,7 +1344,7 @@ fn a_touchdown_may_start_above_the_travel_maximum_but_never_rises_past_its_start
         rig.outcome(id)
     );
 
-    let mut runaway = armed_with(&lift_axis);
+    let mut runaway = armed_with(lift_axis);
     let id = runaway.start(touchdown(PRESS_A, None), Off).unwrap();
     runaway.axis(1.0, 5.0, -PRESS_A);
     runaway.run_for(50);
@@ -1366,7 +1379,7 @@ fn dropped_telemetry_during_touchdown_ends_in_stop_never_contact() {
         "{:?}",
         rig.outcome(id)
     );
-    assert!(rig.ops.status(rig.now).latch.is_some());
+    assert!(rig.status().latch.is_some());
 }
 
 // ----- 8. Page-turn legs --------------------------------------------------------
@@ -1430,7 +1443,7 @@ fn page_turn_legs_follow_the_anchors_and_the_blower_cutoff_fires_once() {
         .collect();
     assert_eq!(cutoffs, vec![&LiftEvent::TurnBlowerCutoff { id }]);
     assert_eq!(
-        rig.ops.status(rig.now).touchdown_mm,
+        rig.status().touchdown_mm,
         Some(-200.4),
         "replaced only on completion"
     );
@@ -1438,21 +1451,21 @@ fn page_turn_legs_follow_the_anchors_and_the_blower_cutoff_fires_once() {
 
 #[test]
 fn reversed_direction_negates_the_native_target() {
-    let mut rig = armed_with(&reversed());
+    let mut rig = armed_with(reversed());
 
     rig.start(MoveTo { position_mm: -80.0 }, Off).unwrap();
 
     assert_eq!(rig.f32_writes(INPUT_POS), vec![10.0]);
 }
 
-fn reversed() -> String {
-    LIFT_AXIS.replace("direction = \"normal\"", "direction = \"reversed\"")
+fn reversed() -> LiftSettings {
+    with_axis(|axis| axis.geometry.direction = AxisDirection::Reversed)
 }
 
 #[test]
 fn touchdown_detects_contact_from_descent_current_only_in_both_directions() {
-    for (profile, torque) in [(LIFT_AXIS.to_owned(), -0.2), (reversed(), 0.2)] {
-        let mut rig = armed_with(&profile);
+    for (profile, torque) in [(LIFT_AXIS, -0.2), (reversed(), 0.2)] {
+        let mut rig = armed_with(profile);
         let id = rig.start(touchdown(PRESS_A, None), Off).unwrap();
         rig.run_for(150);
         // Saturated torque opposing the descent is never contact.
@@ -1484,13 +1497,13 @@ fn stationary_stop_evidence_is_withdrawn_by_contradiction_or_link_loss() {
     contradicted.stop();
     contradicted.run_for(25);
     assert_eq!(
-        contradicted.ops.status(contradicted.now).stop_evidence,
+        contradicted.status().stop_evidence,
         Some(StopEvidence::Stationary)
     );
     contradicted.axis(0.0, -1.0, 0.0);
     contradicted.run_for(25);
     assert_eq!(
-        contradicted.ops.status(contradicted.now).stop_evidence,
+        contradicted.status().stop_evidence,
         Some(StopEvidence::Unconfirmed)
     );
 
@@ -1498,14 +1511,14 @@ fn stationary_stop_evidence_is_withdrawn_by_contradiction_or_link_loss() {
     reconnected.stop();
     reconnected.run_for(25);
     assert_eq!(
-        reconnected.ops.status(reconnected.now).stop_evidence,
+        reconnected.status().stop_evidence,
         Some(StopEvidence::Stationary)
     );
     reconnected.connect();
     // Idle stationary samples in the new epoch reuse no earlier confirmation.
     reconnected.run_for(100);
     assert_eq!(
-        reconnected.ops.status(reconnected.now).stop_evidence,
+        reconnected.status().stop_evidence,
         Some(StopEvidence::Unconfirmed)
     );
 }
@@ -1558,7 +1571,7 @@ fn losing_position_trust_stops_pending_and_active_motion_once() {
         rig.outcome(id),
         Some(LiftOutcome::Fault(LiftFault::Stopped(_)))
     ));
-    assert!(!rig.ops.status(rig.now).position_trusted);
+    assert!(!rig.status().position_trusted);
 }
 
 // ----- 9. Leaving the hold ------------------------------------------------------
@@ -1566,7 +1579,7 @@ fn losing_position_trust_stops_pending_and_active_motion_once() {
 #[test]
 fn a_live_hold_rejects_home_and_descents_and_lifts_away_at_the_press_limit() {
     let mut rig = touched_down();
-    assert_eq!(rig.ops.status(rig.now).live_hold_mm, Some(-200.4));
+    assert_eq!(rig.status().live_hold_mm, Some(-200.4));
     let writes = rig.board.writes.len();
     let wire = rig.wire.len();
 
@@ -1604,7 +1617,7 @@ fn a_live_hold_rejects_home_and_descents_and_lifts_away_at_the_press_limit() {
     assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&PRESS_A));
     arrive(&mut rig);
     assert_eq!(rig.outcome(leg), Some(LiftOutcome::Completed(None)));
-    assert_eq!(rig.ops.status(rig.now).live_hold_mm, None);
+    assert_eq!(rig.status().live_hold_mm, None);
 
     let mark = rig.board.writes.len();
     let park = rig.start(MoveTo { position_mm: -50.0 }, Unknown).unwrap();
@@ -1615,12 +1628,13 @@ fn a_live_hold_rejects_home_and_descents_and_lifts_away_at_the_press_limit() {
 }
 
 #[test]
-fn clear_fault_keeps_the_latch_while_errors_other_than_a_pressed_endstop_remain() {
+fn clear_stop_keeps_the_latch_while_errors_other_than_a_pressed_endstop_remain() {
     let mut stuck = armed();
     stuck.stop();
     stuck.run_for(25);
+    assert_eq!(stuck.verdict(), Some(StopVerdict::Confirmed));
     stuck.board.set_i32(MOTOR_ERROR, 0x40);
-    let clear = stuck.clear_fault().unwrap();
+    let clear = stuck.clear_stop().unwrap();
     stuck.run_for(50);
     assert!(
         matches!(
@@ -1630,7 +1644,7 @@ fn clear_fault_keeps_the_latch_while_errors_other_than_a_pressed_endstop_remain(
         "{:?}",
         stuck.outcome(clear)
     );
-    assert!(stuck.ops.status(stuck.now).latch.is_some());
+    assert!(stuck.status().latch.is_some());
 
     // Parked on a pressed endstop, upstream re-sets only the endstop bit.
     let mut parked = armed();
@@ -1638,10 +1652,11 @@ fn clear_fault_keeps_the_latch_while_errors_other_than_a_pressed_endstop_remain(
     parked.run_for(25);
     parked.board.set_i32(AXIS_ERROR, 1 << 12);
     parked.board.set_bool(MIN_ENDSTOP_STATE, true);
-    let clear = parked.clear_fault().unwrap();
+    assert_eq!(parked.verdict(), Some(StopVerdict::Confirmed));
+    let clear = parked.clear_stop().unwrap();
     parked.run_for(50);
     assert_eq!(parked.outcome(clear), Some(LiftOutcome::Completed(None)));
-    assert_eq!(parked.ops.status(parked.now).latch, None);
+    assert_eq!(parked.status().latch, None);
 }
 
 #[test]
@@ -1649,7 +1664,7 @@ fn an_odrive_error_latches_stop_and_clear_stop_clears_it() {
     let mut rig = homed();
     rig.board.set_i32(MOTOR_ERROR, 0x40);
     rig.run_for(25);
-    let status = rig.ops.status(rig.now);
+    let status = rig.status();
     assert!(
         matches!(&status.latch, Some(StopCause::AxisError(errors)) if errors.contains("motor BrakeCurrentOutOfRange (0x40)")),
         "{:?}",
@@ -1665,7 +1680,7 @@ fn an_odrive_error_latches_stop_and_clear_stop_clears_it() {
     rig.board.set_i32(MOTOR_ERROR, 0);
     rig.run_for(50);
     assert_eq!(rig.outcome(clear), Some(LiftOutcome::Completed(None)));
-    assert_eq!(rig.ops.status(rig.now).latch, None);
+    assert_eq!(rig.status().latch, None);
 }
 
 #[test]
@@ -1674,15 +1689,12 @@ fn resting_on_the_pressed_minimum_endstop_is_not_an_odrive_error() {
     rig.board.set_i32(AXIS_ERROR, 1 << 12);
     rig.board.set_bool(MIN_ENDSTOP_STATE, true);
     rig.run_for(50);
-    assert_eq!(rig.ops.status(rig.now).latch, None);
+    assert_eq!(rig.status().latch, None);
 
     // The bit without the pressed endstop is an error.
     rig.board.set_bool(MIN_ENDSTOP_STATE, false);
     rig.run_for(25);
-    assert!(matches!(
-        rig.ops.status(rig.now).latch,
-        Some(StopCause::AxisError(_))
-    ));
+    assert!(matches!(rig.status().latch, Some(StopCause::AxisError(_))));
 }
 
 #[test]
@@ -1713,10 +1725,18 @@ fn after_a_reconnect_under_the_press_limit_the_odrives_own_limit_is_restored() {
     rig.connect();
     rig.run_for(25);
     assert!(
-        rig.ops.status(rig.now).latch.is_some(),
+        rig.status().latch.is_some(),
         "a reconnect while armed stops"
     );
-    let clear = rig.clear_fault().unwrap();
+    // That Stop is unconfirmed: a new one in this epoch confirms before the clear.
+    assert!(matches!(
+        rig.verdict(),
+        Some(StopVerdict::Unconfirmed { .. })
+    ));
+    rig.stop();
+    rig.run_for(25);
+    assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
+    let clear = rig.clear_stop().unwrap();
     rig.run_for(50);
     assert_eq!(rig.outcome(clear), Some(LiftOutcome::Completed(None)));
     home(&mut rig);
@@ -1734,7 +1754,7 @@ fn unconfirmed(verdict: Option<StopVerdict>) -> bool {
 fn stop_fans_out_disarm_and_all_off_and_confirms_on_stationary_evidence() {
     let mut rig = armed();
 
-    rig.machine_stop();
+    rig.stop();
 
     let (urgent, request) = rig.last_write();
     assert!(*urgent);
@@ -1742,12 +1762,12 @@ fn stop_fans_out_disarm_and_all_off_and_confirms_on_stationary_evidence() {
     assert_eq!(rig.relay_calls, vec![Duration::from_millis(500)]);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirming));
     assert_eq!(
-        rig.control.next_wakeup(),
+        rig.lift.next_wakeup(),
         Some(rig.now + Duration::from_millis(500))
     );
     rig.run_for(25);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
-    assert_eq!(rig.control.next_wakeup(), None);
+    assert_eq!(rig.lift.next_wakeup(), None);
     assert_eq!(rig.relay_calls.len(), 1);
 }
 
@@ -1756,13 +1776,10 @@ fn relay_failure_is_unconfirmed_even_with_a_stationary_axis() {
     let mut rig = armed();
     rig.relay_replies = vec![Err("reply timeout".into())];
 
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
 
-    assert_eq!(
-        rig.ops.status(rig.now).stop_evidence,
-        Some(StopEvidence::Stationary)
-    );
+    assert_eq!(rig.status().stop_evidence, Some(StopEvidence::Stationary));
     assert!(unconfirmed(rig.verdict()), "{:?}", rig.verdict());
 }
 
@@ -1772,7 +1789,7 @@ fn missing_evidence_is_unconfirmed_at_the_deadline_and_late_evidence_never_upgra
     // The axis keeps moving after Disarm, so no stationary sample arrives.
     rig.axis(-50.0, -3.0, 0.0);
 
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(499);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirming));
     rig.run_for(1);
@@ -1780,10 +1797,7 @@ fn missing_evidence_is_unconfirmed_at_the_deadline_and_late_evidence_never_upgra
 
     rig.axis(-50.0, 0.0, 0.0);
     rig.run_for(50);
-    assert_eq!(
-        rig.ops.status(rig.now).stop_evidence,
-        Some(StopEvidence::Stationary)
-    );
+    assert_eq!(rig.status().stop_evidence, Some(StopEvidence::Stationary));
     assert!(unconfirmed(rig.verdict()));
 }
 
@@ -1791,10 +1805,10 @@ fn missing_evidence_is_unconfirmed_at_the_deadline_and_late_evidence_never_upgra
 fn a_lift_fault_latch_is_adopted_and_sends_all_off_once() {
     let mut rig = Rig::new(LIFT_AXIS);
     rig.start(Home, Unknown).unwrap();
-    // Home never finishes, so its timeout latches Stop inside the lift module.
+    // Home never finishes, so its timeout latches Stop inside the lift axis.
     rig.run_for(3_000);
 
-    assert!(rig.ops.status(rig.now).latch.is_some());
+    assert!(rig.status().latch.is_some());
     assert_eq!(rig.relay_calls.len(), 1);
     rig.run_for(100);
     assert_eq!(rig.relay_calls.len(), 1);
@@ -1804,7 +1818,7 @@ fn a_lift_fault_latch_is_adopted_and_sends_all_off_once() {
 #[test]
 fn confirmed_stop_is_withdrawn_by_a_moving_sample() {
     let mut rig = armed();
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
 
@@ -1818,7 +1832,7 @@ fn confirmed_stop_is_withdrawn_by_a_moving_sample() {
 fn stopping_again_starts_a_new_attempt_that_can_confirm() {
     let mut rig = armed();
     rig.relay_replies = vec![Err("Monospace disconnected".into())];
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
     assert!(unconfirmed(rig.verdict()));
     assert!(
@@ -1826,7 +1840,7 @@ fn stopping_again_starts_a_new_attempt_that_can_confirm() {
         "Unconfirmed Stop cannot be cleared"
     );
 
-    rig.machine_stop();
+    rig.stop();
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirming));
     rig.run_for(25);
 
@@ -1838,13 +1852,13 @@ fn stopping_again_starts_a_new_attempt_that_can_confirm() {
 fn a_repeated_stop_while_confirming_keeps_the_deadline() {
     let mut rig = armed();
     rig.axis(-50.0, -3.0, 0.0);
-    rig.machine_stop();
-    let deadline = rig.control.next_wakeup().unwrap();
+    rig.stop();
+    let deadline = rig.lift.next_wakeup().unwrap();
     rig.run_for(100);
 
-    rig.machine_stop();
+    rig.stop();
 
-    assert_eq!(rig.control.next_wakeup(), Some(deadline));
+    assert_eq!(rig.lift.next_wakeup(), Some(deadline));
     assert_eq!(rig.relay_calls.len(), 1, "ALL OFF was already processed");
     assert_eq!(
         rig.board
@@ -1861,8 +1875,8 @@ fn a_repeated_stop_while_confirming_keeps_the_deadline() {
 fn clear_stop_needs_a_confirmed_stop_and_never_arms() {
     let mut rig = armed();
     rig.axis(-50.0, -3.0, 0.0);
-    rig.machine_stop();
-    assert_eq!(rig.clear_stop(), Err(sans_core::ClearRefused::NotConfirmed));
+    rig.stop();
+    assert_eq!(rig.clear_stop(), Err(ClearRefused::NotConfirmed));
     rig.axis(-50.0, 0.0, 0.0);
     rig.run_for(25);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
@@ -1877,27 +1891,24 @@ fn clear_stop_needs_a_confirmed_stop_and_never_arms() {
         states,
         "clear never arms"
     );
-    assert_eq!(rig.ops.status(rig.now).latch, None);
-    assert_eq!(rig.control.status(), None);
-    assert!(rig.ops.status(rig.now).position_trusted);
+    assert_eq!(rig.status().latch, None);
+    assert_eq!(rig.lift.stop_status(), None);
+    assert!(rig.status().position_trusted);
 }
 
 #[test]
 fn reconnect_unconfirms_and_a_new_stop_confirms_in_the_new_epoch() {
     let mut rig = armed();
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
 
     rig.connect();
     rig.run_for(25);
-    assert!(
-        rig.ops.status(rig.now).latch.is_some(),
-        "a reconnect keeps the latch"
-    );
+    assert!(rig.status().latch.is_some(), "a reconnect keeps the latch");
     assert!(unconfirmed(rig.verdict()));
 
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
 }
@@ -1905,7 +1916,7 @@ fn reconnect_unconfirms_and_a_new_stop_confirms_in_the_new_epoch() {
 #[test]
 fn clear_stop_fails_and_keeps_the_latch_while_the_axis_moves() {
     let mut rig = armed();
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
 
@@ -1918,14 +1929,14 @@ fn clear_stop_fails_and_keeps_the_latch_while_the_axis_moves() {
         rig.outcome(clear),
         Some(LiftOutcome::Fault(LiftFault::ClearFailed(_)))
     ));
-    assert!(rig.ops.status(rig.now).latch.is_some());
+    assert!(rig.status().latch.is_some());
     assert!(unconfirmed(rig.verdict()), "{:?}", rig.verdict());
 }
 
 #[test]
 fn a_stop_the_lift_module_repeats_on_its_own_is_a_new_attempt() {
     let mut rig = armed();
-    rig.machine_stop();
+    rig.stop();
     rig.run_for(25);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
 
@@ -1935,7 +1946,7 @@ fn a_stop_the_lift_module_repeats_on_its_own_is_a_new_attempt() {
     rig.run_for(2_100);
 
     assert_eq!(rig.relay_calls.len(), 2);
-    assert!(rig.ops.status(rig.now).latch.is_some());
+    assert!(rig.status().latch.is_some());
 }
 
 // ----- 11. Torque Touchdown and native-reference trust --------------------------
@@ -1984,7 +1995,7 @@ fn cancel_during_torque_entry_retires_the_remaining_press_writes() {
         rig.outcome(id),
         Some(LiftOutcome::Cancelled { .. })
     ));
-    assert!(rig.ops.status(rig.now).latch.is_none());
+    assert!(rig.status().latch.is_none());
 }
 
 #[test]
@@ -1992,7 +2003,7 @@ fn stop_during_torque_entry_discards_stages_even_after_the_late_reply() {
     let mut rig = armed();
     rig.board.fault_next(CONTROLLER_VEL_LIMIT, ReplyFault::Hold);
     let id = rig.start(touchdown(PRESS_A, Some(4.0)), Off).unwrap();
-    rig.machine_stop();
+    rig.stop();
     let mark = rig.board.writes.len();
     for reply in rig.board.take_held() {
         rig.engine.receive(rig.now, &reply);
@@ -2041,12 +2052,10 @@ fn torque_touchdown_defaults_to_the_lower_native_speed_limit() {
 
 #[test]
 fn the_profile_touchdown_speed_applies_unless_the_request_names_one() {
-    let profile = VALID_PROFILE.replace(
-        "touchdown_press_current_a = 2.0\n",
-        "touchdown_press_current_a = 2.0\ntouchdown_velocity_limit_mm_s = 4.0\n",
-    );
+    let mut settings = LIFT_AXIS;
+    settings.motion.touchdown_velocity_limit_mm_s = Some(4.0);
     for (requested, turns_s) in [(None, 0.5), (Some(6.0), 0.75)] {
-        let mut rig = Rig::with_profile(&format!("{profile}{LIFT_AXIS}"));
+        let mut rig = Rig::new(settings.clone());
         home(&mut rig);
         arm(&mut rig);
         rig.start(touchdown(PRESS_A, requested), Off).unwrap();
@@ -2091,10 +2100,8 @@ fn a_stop_during_a_touchdown_restores_the_boards_own_limits_once_idle() {
 fn restoring_the_boards_limits_on_request_waits_out_a_live_hold() {
     let mut rig = touched_down();
     let writes = rig.board.writes.len();
-    let mut link = port(&mut rig.engine, &mut rig.tickets, rig.now);
     // The hold still presses in torque mode.
-    assert!(!rig.ops.restore_board_limits(&mut link));
-    drop(link);
+    assert!(!rig.restore_board_limits());
     rig.run_for(25);
     assert_eq!(rig.board.writes.len(), writes);
 
@@ -2110,15 +2117,13 @@ fn restoring_the_boards_limits_on_request_waits_out_a_live_hold() {
     arrive(&mut rig);
     assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
     assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&PRESS_A));
-    let mut link = port(&mut rig.engine, &mut rig.tickets, rig.now);
-    assert!(rig.ops.restore_board_limits(&mut link));
-    drop(link);
+    assert!(rig.restore_board_limits());
     // No operation overlaps the restore.
     assert_eq!(
         rig.start(touchdown(PRESS_A, None), Off),
         Err(LiftRejection::Busy)
     );
-    rig.run_until(50, |rig| !rig.ops.restoring_board_limits());
+    rig.run_until(50, |rig| !rig.status().restoring_board_limits);
     assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&4.8));
 }
 
@@ -2147,7 +2152,7 @@ fn a_completed_torque_hold_still_stops_if_contact_gives_way() {
     let mut rig = touched_down();
     rig.axis(-203.0, -1.0, -PRESS_A);
     rig.run_for(25);
-    assert!(rig.ops.status(rig.now).latch.is_some());
+    assert!(rig.status().latch.is_some());
     assert_eq!(rig.board.requested_states().last(), Some(&1));
     assert_eq!(rig.relay_calls.len(), 1);
 }
@@ -2159,7 +2164,7 @@ fn home_after_a_torque_stop_recovers_even_outside_normal_travel() {
     rig.run_for(50);
     assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
     rig.clear_stop().unwrap();
-    rig.run_until(100, |rig| rig.ops.status(rig.now).latch.is_none());
+    rig.run_until(100, |rig| rig.status().latch.is_none());
     let mark = rig.board.writes.len();
     let id = rig.start(Home, Unknown).unwrap();
     assert!(!rig.write_order_since(mark).contains(&INPUT_POS));
@@ -2172,8 +2177,8 @@ fn home_after_a_torque_stop_recovers_even_outside_normal_travel() {
 
 #[test]
 fn reversed_motor_current_direction_does_not_reverse_the_torque_command() {
-    for (profile, torque) in [(LIFT_AXIS.to_owned(), -0.1), (reversed(), 0.1)] {
-        let mut rig = Rig::new(&profile);
+    for (profile, torque) in [(LIFT_AXIS, -0.1), (reversed(), 0.1)] {
+        let mut rig = Rig::new(profile);
         rig.board.set_i32(MOTOR_DIRECTION, -1);
         rig.board.set_f32(TORQUE_CONSTANT, 0.05); // commissioned Nm/A
         rig.connect();
@@ -2187,7 +2192,7 @@ fn reversed_motor_current_direction_does_not_reverse_the_torque_command() {
             rig.outcome(id),
             Some(LiftOutcome::Completed(Some(_)))
         ));
-        assert!(rig.ops.status(rig.now).latch.is_none());
+        assert!(rig.status().latch.is_none());
     }
 }
 
@@ -2209,8 +2214,8 @@ fn cancelling_lift_away_ends_torque_hold_without_latching_stop() {
         rig.outcome(id),
         Some(LiftOutcome::Cancelled { .. })
     ));
-    assert_eq!(rig.ops.status(rig.now).live_hold_mm, None);
-    assert!(rig.ops.status(rig.now).latch.is_none());
+    assert_eq!(rig.status().live_hold_mm, None);
+    assert!(rig.status().latch.is_none());
     assert_eq!(rig.f32_writes(CURRENT_LIM).last(), Some(&PRESS_A));
     rig.start(
         MoveTo {
@@ -2224,12 +2229,9 @@ fn cancelling_lift_away_ends_torque_hold_without_latching_stop() {
 
 #[test]
 fn torque_hold_depth_smaller_than_position_tolerance_still_holds_contact() {
-    let profile = LIFT_AXIS.replace(
-        "touchdown_hold_depth_mm = 2.0",
-        "touchdown_hold_depth_mm = 0.1",
-    );
+    let profile = with_axis(|axis| axis.touchdown_hold_depth_mm = 0.1);
     for complete_first in [false, true] {
-        let mut rig = armed_with(&profile);
+        let mut rig = armed_with(profile.clone());
         let id = rig.start(touchdown(PRESS_A, None), Off).unwrap();
         rig.axis(-200.0, 0.0, -PRESS_A);
         rig.run_for(if complete_first { 500 } else { 220 });
@@ -2238,12 +2240,12 @@ fn torque_hold_depth_smaller_than_position_tolerance_still_holds_contact() {
                 rig.outcome(id),
                 Some(LiftOutcome::Completed(Some(_)))
             ));
-            assert!(rig.ops.status(rig.now).latch.is_none());
+            assert!(rig.status().latch.is_none());
         }
         rig.axis(-200.2, 0.0, -PRESS_A);
         rig.run_for(50);
         if complete_first {
-            assert!(rig.ops.status(rig.now).latch.is_some());
+            assert!(rig.status().latch.is_some());
         } else {
             rig.trajectory_done();
             rig.run_for(25);
@@ -2279,8 +2281,8 @@ fn malformed_telemetry_between_torque_stages_sends_no_further_setup_writes() {
 
 #[test]
 fn torque_touchdown_allows_the_firmware_limiter_to_reduce_press_current() {
-    let profile = LIFT_AXIS.replace("mm_per_turn = 8.0", "mm_per_turn = 5.0");
-    let mut rig = Rig::new(&profile);
+    let profile = with_axis(|axis| axis.geometry.mm_per_turn = 5.0);
+    let mut rig = Rig::new(profile);
     rig.board.set_f32(VEL_GAIN, 0.01);
     rig.connect();
     home(&mut rig);
@@ -2296,7 +2298,7 @@ fn torque_touchdown_allows_the_firmware_limiter_to_reduce_press_current() {
             Some(&(speed / 5.0))
         );
         assert_eq!(rig.outcome(id), None);
-        assert!(rig.ops.status(rig.now).latch.is_none());
+        assert!(rig.status().latch.is_none());
         rig.cancel(id);
         rig.trajectory_done();
         rig.run_for(25);
@@ -2315,7 +2317,7 @@ fn touchdown_at_travel_limit_cancels_without_a_projected_stop() {
     // sample would extend past -300 mm, but Touchdown is stopped by the book.
     rig.axis(-300.0, -3.0, -PRESS_A);
     rig.run_for(25);
-    assert!(rig.ops.status(rig.now).latch.is_none());
+    assert!(rig.status().latch.is_none());
     assert_eq!(rig.board.requested_states(), vec![1, 11, 8]);
     rig.axis(-300.0, 0.0, -PRESS_A);
     rig.trajectory_done();
@@ -2324,7 +2326,7 @@ fn touchdown_at_travel_limit_cancels_without_a_projected_stop() {
         rig.outcome(id),
         Some(LiftOutcome::Fault(LiftFault::TravelExhausted))
     );
-    assert!(rig.ops.status(rig.now).position_trusted);
+    assert!(rig.status().position_trusted);
 }
 
 #[test]
@@ -2333,7 +2335,7 @@ fn touchdown_cancel_still_stops_on_measured_overtravel() {
     let id = rig.start(touchdown(PRESS_A, None), Off).unwrap();
     rig.axis(-300.0, -3.0, -PRESS_A);
     rig.run_for(25);
-    assert!(rig.ops.status(rig.now).latch.is_none());
+    assert!(rig.status().latch.is_none());
     rig.axis(-300.25, 0.0, -PRESS_A);
     rig.trajectory_done();
     rig.run_for(25);
@@ -2361,11 +2363,11 @@ fn touchdown_can_record_contact_inside_the_old_hold_depth_margin() {
                 hold_limit_mm: -300.0,
             })))
         );
-        assert!(rig.ops.status(rig.now).latch.is_none());
+        assert!(rig.status().latch.is_none());
         assert_eq!(rig.moves(), vec![0.0]);
         rig.axis(-300.0, 0.0, -PRESS_A);
         rig.run_for(25);
-        assert!(rig.ops.status(rig.now).latch.is_some());
+        assert!(rig.status().latch.is_some());
         assert_eq!(rig.board.requested_states().last(), Some(&1));
     }
 }
@@ -2375,7 +2377,7 @@ fn native_homed_encoder_allows_motion_without_a_host_observed_home() {
     let mut rig = Rig::new(LIFT_AXIS);
     rig.board.set_bool(IS_HOMED, true);
     rig.run_for(25);
-    assert!(rig.ops.status(rig.now).position_trusted);
+    assert!(rig.status().position_trusted);
     arm(&mut rig);
     rig.start(MoveTo { position_mm: -10.0 }, Off).unwrap();
     assert_eq!(rig.board.requested_states(), vec![1, 8]);
@@ -2386,7 +2388,7 @@ fn native_homed_encoder_allows_motion_without_a_host_observed_home() {
 fn native_homed_trust_expires_without_fresh_samples_and_needs_a_verified_link() {
     let mut rig = homed();
     assert!(
-        !rig.ops
+        !rig.lift
             .status(rig.now + Duration::from_millis(101))
             .position_trusted
     );
@@ -2403,7 +2405,7 @@ fn native_homed_trust_expires_without_fresh_samples_and_needs_a_verified_link() 
     status.phase = sans_odrive::LinkPhase::Faulted;
     rig.feed(LinkEvent::Status(status));
     rig.feed(LinkEvent::Telemetry(sample));
-    assert!(!rig.ops.status(rig.now).position_trusted);
+    assert!(!rig.status().position_trusted);
 }
 
 #[test]
@@ -2421,10 +2423,10 @@ fn reconnect_uses_only_the_new_epochs_native_reference() {
     rig.board.set_bool(IS_HOMED, false);
     rig.connect();
     rig.feed(LinkEvent::Telemetry(old));
-    assert!(!rig.ops.status(rig.now).position_trusted);
+    assert!(!rig.status().position_trusted);
     rig.board.set_bool(IS_HOMED, true);
     rig.run_for(25);
-    assert!(rig.ops.status(rig.now).position_trusted);
+    assert!(rig.status().position_trusted);
     assert_eq!(rig.board.requested_states(), vec![1, 11, 1]);
 }
 
@@ -2451,12 +2453,12 @@ fn invalid_native_reference_stops_motion_and_a_fresh_valid_report_restores_trust
             rig.outcome(id),
             Some(LiftOutcome::Fault(LiftFault::Stopped(_)))
         ));
-        assert!(!rig.ops.status(rig.now).position_trusted);
+        assert!(!rig.status().position_trusted);
         rig.board.set_bool(IS_HOMED, true);
         rig.board.set_bool(ENCODER_IS_READY, true);
         rig.board.set_i32(ENCODER_ERROR, 0);
         rig.run_for(25);
-        assert!(rig.ops.status(rig.now).position_trusted);
+        assert!(rig.status().position_trusted);
         assert_eq!(
             rig.start(MoveTo { position_mm: -10.0 }, Off),
             Err(LiftRejection::Latched)
@@ -2468,11 +2470,11 @@ fn invalid_native_reference_stops_motion_and_a_fresh_valid_report_restores_trust
 fn completed_torque_hold_stops_when_native_position_reference_is_lost() {
     for endpoint in [IS_HOMED, ENCODER_IS_READY] {
         let mut rig = touched_down();
-        assert!(rig.ops.status(rig.now).active.is_none());
+        assert!(rig.status().active.is_none());
         rig.board.set_bool(endpoint, false);
         rig.run_for(25);
-        assert!(rig.ops.status(rig.now).latch.is_some());
-        assert!(!rig.ops.status(rig.now).position_trusted);
+        assert!(rig.status().latch.is_some());
+        assert!(!rig.status().position_trusted);
         assert_eq!(rig.board.requested_states().last(), Some(&1));
         assert_eq!(rig.relay_calls.len(), 1);
     }
@@ -2563,4 +2565,208 @@ fn malformed_urgent_press_reply_finishes_once_and_still_allows_disarm() {
         vec![sans_odrive::CommandResult::Completed]
     );
     assert_eq!(rig.board.requested_states().last(), Some(&1));
+}
+
+// ----- 12. The lift axis's one interface ----------------------------------------
+
+#[test]
+fn a_stop_latched_inside_start_on_a_closed_link_sends_all_off_before_start_returns() {
+    let mut rig = armed();
+    rig.close_writer();
+
+    let mut port = relays(&mut rig.relay_calls, &mut rig.relay_replies);
+    let id = rig
+        .lift
+        .start(rig.now, MoveTo { position_mm: -10.0 }, Off, &mut port)
+        .unwrap();
+    drop(port);
+
+    assert_eq!(rig.relay_calls, vec![Duration::from_millis(500)]);
+    let stop = rig.lift.stop_status().unwrap();
+    assert!(matches!(stop.cause, StopCause::LinkLost(_)), "{stop:?}");
+    assert!(
+        matches!(stop.verdict, StopVerdict::Unconfirmed { .. }),
+        "no Disarm reached a closed link: {stop:?}"
+    );
+    rig.forward();
+    assert!(matches!(
+        rig.outcome(id),
+        Some(LiftOutcome::Fault(LiftFault::Stopped(StopCause::LinkLost(
+            _
+        ))))
+    ));
+}
+
+#[test]
+fn a_stop_latched_inside_cancel_on_a_closed_link_sends_all_off_before_cancel_returns() {
+    let mut rig = armed();
+    let id = rig
+        .start(
+            MoveTo {
+                position_mm: -100.0,
+            },
+            Off,
+        )
+        .unwrap();
+    rig.axis(-40.0, -3.0, -0.5);
+    rig.run_for(25);
+    rig.close_writer();
+
+    let mut port = relays(&mut rig.relay_calls, &mut rig.relay_replies);
+    rig.lift.cancel(rig.now, id, &mut port);
+    drop(port);
+
+    assert_eq!(rig.relay_calls.len(), 1);
+    assert!(rig.lift.stop_status().is_some());
+    rig.forward();
+    assert!(matches!(
+        rig.outcome(id),
+        Some(LiftOutcome::Fault(LiftFault::Stopped(StopCause::LinkLost(
+            _
+        ))))
+    ));
+}
+
+#[test]
+fn events_arrive_in_one_queue_cutoff_then_finish_then_stop_changed() {
+    let mut rig = touched_down();
+    for next in [
+        PageTurnLeg::ToClassificationStart,
+        PageTurnLeg::ToWiggleStart,
+        PageTurnLeg::ToFinalLift,
+    ] {
+        let id = rig
+            .start(
+                Leg {
+                    leg: next,
+                    page_width_mm: 150.0,
+                },
+                Unknown,
+            )
+            .unwrap();
+        arrive(&mut rig);
+        assert_eq!(rig.outcome(id), Some(LiftOutcome::Completed(None)));
+    }
+    let mark = rig.events.len();
+    let id = rig
+        .start(
+            Touchdown {
+                press_current_a: Some(PRESS_A),
+                velocity_limit_mm_s: None,
+                post_turn_page_width_mm: Some(150.0),
+            },
+            Off,
+        )
+        .unwrap();
+    rig.axis(-100.0, -5.0, -0.5);
+    rig.run_for(25);
+    rig.stop();
+
+    let events = &rig.events[mark..];
+    assert!(
+        matches!(
+            events,
+            [
+                LiftEvent::TurnBlowerCutoff { id: cutoff },
+                LiftEvent::Finished {
+                    id: finished,
+                    outcome: LiftOutcome::Fault(LiftFault::Stopped(StopCause::Requested(_))),
+                    ..
+                },
+                LiftEvent::StopChanged {
+                    previous: None,
+                    current: Some(StopStatus {
+                        verdict: StopVerdict::Confirming,
+                        ..
+                    }),
+                },
+            ] if *cutoff == id && *finished == id
+        ),
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn every_accepted_operation_finishes_exactly_once() {
+    let mut rig = Rig::new(LIFT_AXIS);
+    let home = rig.start(Home, Unknown).unwrap();
+    rig.run_for(5);
+    finish_home(&mut rig);
+    rig.run_for(25);
+    let arm = rig.start(Arm, Unknown).unwrap();
+    rig.run_for(25);
+    let moved = rig.start(MoveTo { position_mm: -10.0 }, Off).unwrap();
+    arrive(&mut rig);
+    let cancelled = rig.start(MoveTo { position_mm: -60.0 }, Off).unwrap();
+    rig.axis(-20.0, -3.0, -0.5);
+    rig.run_for(25);
+    rig.cancel(cancelled);
+    rig.axis(-21.0, 0.0, 0.0);
+    rig.trajectory_done();
+    rig.run_for(25);
+    let stopped = rig.start(touchdown(PRESS_A, None), Off).unwrap();
+    rig.run_for(25);
+    rig.stop();
+    rig.stop();
+    rig.run_for(100);
+
+    let ids = [home, arm, moved, cancelled, stopped];
+    for id in ids {
+        assert_eq!(rig.finishes(id).len(), 1, "{id:?}: {:#?}", rig.events);
+    }
+    let finishes = rig
+        .events
+        .iter()
+        .filter(|event| matches!(event, LiftEvent::Finished { .. }))
+        .count();
+    assert_eq!(finishes, ids.len());
+}
+
+#[test]
+fn stop_changes_are_reported_with_the_previous_and_new_status() {
+    let mut rig = armed();
+    rig.stop();
+    rig.run_for(25);
+    let clear = rig.clear_stop().unwrap();
+    rig.run_for(50);
+    assert_eq!(rig.outcome(clear), Some(LiftOutcome::Completed(None)));
+
+    assert_eq!(
+        rig.stop_changes(),
+        vec![
+            (None, Some(StopVerdict::Confirming)),
+            (Some(StopVerdict::Confirming), Some(StopVerdict::Confirmed)),
+            (Some(StopVerdict::Confirmed), None),
+        ]
+    );
+    let first = rig
+        .events
+        .iter()
+        .find_map(|event| match event {
+            LiftEvent::StopChanged {
+                current: Some(current),
+                ..
+            } => Some(current.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(first.cause, StopCause::Requested("touchscreen".into()));
+}
+
+#[test]
+fn a_latched_stop_clears_only_through_clear_stop_from_confirmed() {
+    let mut rig = armed();
+    rig.axis(-50.0, -3.0, 0.0);
+    rig.stop();
+    assert_eq!(rig.verdict(), Some(StopVerdict::Confirming));
+    let clear_fault = call!(&mut rig, |lift, now, all_off| lift
+        .clear_fault(now, all_off));
+    assert_eq!(clear_fault, Err(LiftRejection::Latched));
+    assert_eq!(rig.clear_stop(), Err(ClearRefused::NotConfirmed));
+    assert!(rig.board.writes_to(CLEAR_ERRORS).is_empty());
+
+    rig.axis(-50.0, 0.0, 0.0);
+    rig.run_for(25);
+    assert_eq!(rig.verdict(), Some(StopVerdict::Confirmed));
+    assert!(rig.clear_stop().is_ok());
 }

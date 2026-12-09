@@ -1,0 +1,18 @@
+[package]
+name = "sans-lift"
+description = "Lift-axis operations and cross-board Stop on top of the ODrive link"
+edition = "2021"
+version = "0.1.0"
+
+[features]
+# The fixture lift axis, for tests in this and other crates.
+test-support = []
+
+[dependencies]
+log = "0.4"
+sans-odrive = { path = "../sans-odrive" }
+thiserror = "2"
+
+[dev-dependencies]
+sans-lift = { path = ".", features = ["test-support"] }
+sans-odrive = { path = "../sans-odrive", features = ["test-support"] }

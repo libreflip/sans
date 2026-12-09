@@ -9,18 +9,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 
+use sans_lift::{
+    AllOff, LiftAxis, LiftConfig, LiftEvent, LiftFault, LiftOutcome, LiftRejection, LiftRequest,
+    OperationId, StopCause, StopStatus, StopVerdict, VacuumEvidence,
+};
 use sans_odrive::{
-    spawn_link, DiscoveryRecord, FibreOpener, LinkCommand, LinkConfig, LinkEvent, LinkHandle,
-    LinkPhase, LinkRunner, LinkStatus, Priority, TelemetrySample, TelemetryValues, Ticket,
+    spawn_link, DiscoveryRecord, FibreOpener, LinkConfig, LinkEvent, LinkHandle, LinkPhase,
+    LinkRunner, LinkStatus, LinkWriter, TelemetrySample, TelemetryValues,
 };
 
 use crate::camera::{CapturePair, CapturePairError};
-use crate::device_values::link_settings;
-use crate::lift::{
-    LiftEvent, LiftFault, LiftOperations, LiftOutcome, LiftRejection, LiftRequest, OperationId,
-    StopCause, VacuumEvidence,
-};
-use crate::stop::{Relays, StopControl, StopStatus, StopVerdict};
+use crate::device_values::{lift_settings, link_settings};
 use crate::{prepare_machine_profile, PreparedMachineProfile, StartupError};
 
 mod cycle;
@@ -570,6 +569,9 @@ fn spawn_controller<Factory: MachineFactory>(
     profile: PreparedMachineProfile,
     mut factory: Factory,
 ) -> Result<ControllerHandle, StartupError> {
+    // Built before the controller thread, so the thread always has a Stop path.
+    let lift_config =
+        LiftConfig::new(lift_settings(profile.profile())).map_err(StartupError::LiftAxisValues)?;
     let (intent_sender, inbox) = mpsc::channel();
     let link_events = intent_sender.clone();
     let machine_events = intent_sender.clone();
@@ -597,7 +599,8 @@ fn spawn_controller<Factory: MachineFactory>(
             let profile = Arc::new(profile);
             // The ODrive opener is requested only after the profile validated,
             // and before live Camera and board resources are opened.
-            let mut lift = LiftAxis::start(&profile, factory.odrive_opener(), link_events);
+            let mut lift =
+                LiftLink::start(&profile, lift_config, factory.odrive_opener(), link_events);
             let machine = spawn_machine(Arc::clone(&profile), factory, machine_events);
             let mut board: Option<Box<dyn MachineBoard>> = None;
             let mut board_setup: Option<Result<SetupDiagnostic, SetupBlocker>> = None;
@@ -648,11 +651,7 @@ fn spawn_controller<Factory: MachineFactory>(
 
             loop {
                 // Lift deadlines run on every pass: a busy inbox never times out.
-                if lift.poll(Instant::now(), &mut relays(&mut board))
-                    && !state.publish(&mut lift, &mut board)
-                {
-                    return;
-                }
+                lift.axis.poll(Instant::now(), &mut relays(&mut board));
                 // A Stop ended the session; its attempt is still logged.
                 save_orphans(&mut state, &machine);
                 let mut changed = false;
@@ -665,19 +664,26 @@ fn spawn_controller<Factory: MachineFactory>(
                     inbox: &inbox,
                     deferred: &mut deferred,
                 };
-                // A cutoff and a finish from one pass arrive in that order.
-                for id in cycle.lift.take_cutoffs() {
-                    if state.workflow.lift_op() == Some(id) {
-                        changed |= cycle.drive(&mut state.workflow, Input::TurnBlowerCutoff);
-                    }
-                }
-                for (id, outcome) in cycle.lift.take_finished() {
-                    changed |= state.workflow.home_finished(id, &outcome);
-                    if let Workflow::Scanning(session) = &mut state.workflow {
-                        if session.lift_op == Some(id) {
-                            session.lift_op = None;
-                            changed |= cycle.drive(&mut state.workflow, Input::LiftFinished(outcome));
+                // One ordered queue: a cutoff precedes its Touchdown's finish.
+                for event in cycle.lift.take_events() {
+                    log_lift_event(&event);
+                    match event {
+                        LiftEvent::TurnBlowerCutoff { id } => {
+                            if state.workflow.lift_op() == Some(id) {
+                                changed |= cycle.drive(&mut state.workflow, Input::TurnBlowerCutoff);
+                            }
                         }
+                        LiftEvent::Finished { id, outcome, .. } => {
+                            changed |= state.workflow.home_finished(id, &outcome);
+                            if let Workflow::Scanning(session) = &mut state.workflow {
+                                if session.lift_op == Some(id) {
+                                    session.lift_op = None;
+                                    changed |= cycle
+                                        .drive(&mut state.workflow, Input::LiftFinished(outcome));
+                                }
+                            }
+                        }
+                        LiftEvent::StopChanged { .. } => changed = true,
                     }
                 }
                 if state.workflow.cycle_wakeup().is_some_and(|at| at <= Instant::now()) {
@@ -695,7 +701,8 @@ fn spawn_controller<Factory: MachineFactory>(
                     .into_iter()
                     .chain(lift.refresh_wait(now))
                     .chain(
-                        lift.next_wakeup()
+                        lift.axis
+                            .next_wakeup()
                             .into_iter()
                             .chain(state.workflow.cycle_wakeup())
                             .map(|at| at.saturating_duration_since(now)),
@@ -752,13 +759,13 @@ fn spawn_controller<Factory: MachineFactory>(
                 match message {
                     Inbox::Intent(ControllerIntent::Stop) => {
                         let cause = StopCause::Requested(stopped_by.into());
-                        lift.stop(Instant::now(), cause, &mut relays(&mut board));
+                        lift.axis.stop(Instant::now(), cause, &mut relays(&mut board));
                         if !state.publish(&mut lift, &mut board) {
                             return;
                         }
                     }
                     Inbox::Intent(ControllerIntent::ClearStop) => {
-                        lift.clear_stop(Instant::now());
+                        lift.clear_stop(Instant::now(), &mut relays(&mut board));
                         if !state.publish(&mut lift, &mut board) {
                             return;
                         }
@@ -804,7 +811,7 @@ fn spawn_controller<Factory: MachineFactory>(
                         }
                         // Homing leaves the diagnostic preview behind.
                         state.screen = MachineScreen::Setup(state.setup.clone());
-                        state.workflow = match lift.home(Instant::now()) {
+                        state.workflow = match lift.home(Instant::now(), &mut relays(&mut board)) {
                             Ok(id) => {
                                 log::info!("Home started as lift operation {id:?}");
                                 Workflow::Homing(id)
@@ -937,9 +944,7 @@ fn spawn_controller<Factory: MachineFactory>(
                         return;
                     }
                     Inbox::Link(event) => {
-                        let now = Instant::now();
-                        let stop_changed = lift.handle(now, &event, &mut relays(&mut board));
-                        let publish = lift.apply(event) || stop_changed || lift.refresh_due(now);
+                        let publish = lift.handle(Instant::now(), event, &mut relays(&mut board));
                         if publish && !state.publish(&mut lift, &mut board) {
                             return;
                         }
@@ -1063,7 +1068,7 @@ fn spawn_controller<Factory: MachineFactory>(
                         log::error!("board lost: {}", blocker.summary);
                         // Stop while the board may still switch its relays off.
                         let cause = StopCause::LinkLost(blocker.summary.clone());
-                        lift.stop(Instant::now(), cause, &mut relays(&mut board));
+                        lift.axis.stop(Instant::now(), cause, &mut relays(&mut board));
                         board = None;
                         // Captures need the board's light, and the blocker stays shown.
                         state.cameras_live = false;
@@ -1080,7 +1085,7 @@ fn spawn_controller<Factory: MachineFactory>(
                         if matches!(state.workflow, Workflow::Scanning(_)) {
                             let cause =
                                 StopCause::Uncertain(format!("Machine lost: {}", blocker.summary));
-                            lift.stop(Instant::now(), cause, &mut relays(&mut board));
+                            lift.axis.stop(Instant::now(), cause, &mut relays(&mut board));
                         }
                         state.cameras_live = false;
                         state.set_setup(SetupState::Blocked {
@@ -1127,7 +1132,7 @@ fn save_orphans(state: &mut Projection, machine: &Option<Sender<MachineRequest>>
 /// Runs the Capture cycle's effects against the lift axis, the board and
 /// the Machine thread, feeding each reply straight back.
 struct CycleDriver<'a> {
-    lift: &'a mut LiftAxis,
+    lift: &'a mut LiftLink,
     board: &'a mut Option<Box<dyn MachineBoard>>,
     machine: &'a Option<Sender<MachineRequest>>,
     capturing: &'a mut Option<CaptureFor>,
@@ -1159,7 +1164,11 @@ impl CycleDriver<'_> {
                     }
                     Effect::Lift(request, vacuum) => {
                         let now = self.catch_up();
-                        match self.lift.begin(now, request, vacuum) {
+                        match self
+                            .lift
+                            .axis
+                            .start(now, request, vacuum, &mut relays(self.board))
+                        {
                             Ok(id) => session.lift_op = Some(id),
                             Err(rejection) => inputs.push_back(Input::LiftRefused(format!(
                                 "{request:?} was refused: {rejection:?}"
@@ -1168,7 +1177,7 @@ impl CycleDriver<'_> {
                     }
                     Effect::CancelLift => {
                         if let Some(id) = session.lift_op {
-                            self.lift.cancel(now, id);
+                            self.lift.axis.cancel(now, id, &mut relays(self.board));
                         }
                     }
                     Effect::Capture => {
@@ -1195,7 +1204,7 @@ impl CycleDriver<'_> {
                     }
                     Effect::Stop(reason) => {
                         let cause = StopCause::Uncertain(format!("Capture cycle: {reason}"));
-                        self.lift.stop(now, cause, &mut relays(self.board));
+                        self.lift.axis.stop(now, cause, &mut relays(self.board));
                     }
                 }
             }
@@ -1214,12 +1223,12 @@ impl CycleDriver<'_> {
             match message {
                 Inbox::Link(event) => {
                     self.lift
-                        .handle(Instant::now(), &event, &mut relays(self.board));
-                    self.lift.apply(event);
+                        .handle(Instant::now(), event, &mut relays(self.board));
                 }
                 Inbox::Intent(ControllerIntent::Stop) => {
                     let cause = StopCause::Requested("touchscreen Stop".into());
                     self.lift
+                        .axis
                         .stop(Instant::now(), cause, &mut relays(self.board));
                     self.deferred.push_front(message);
                 }
@@ -1279,14 +1288,14 @@ impl Projection {
     }
 
     /// The live gates for Home and scanning.
-    fn readiness(&self, lift: &LiftAxis, board_live: bool) -> ScanReadiness {
+    fn readiness(&self, lift: &LiftLink, board_live: bool) -> ScanReadiness {
         let reason = if !self.cameras_live {
             "the Cameras are not ready"
         } else if !board_live {
             "Monospace is not connected"
         } else if lift.status.phase != LinkPhase::Verified {
             "the lift axis is not verified"
-        } else if lift.stop.status().is_some() {
+        } else if lift.axis.stop_status().is_some() {
             "Stop is latched"
         } else {
             return ScanReadiness::Enabled;
@@ -1300,9 +1309,9 @@ impl Projection {
     /// gate fails or native Position trust is lost. Fresh homed evidence may
     /// return Setup to Idle; interrupted work never resumes automatically.
     /// #30 will keep the interrupted Capture cycle instead.
-    fn reconcile(&mut self, lift: &LiftAxis, board_live: bool) {
+    fn reconcile(&mut self, lift: &LiftLink, board_live: bool) {
         let enabled = self.readiness(lift, board_live).is_enabled();
-        let trusted = lift.ops.status(Instant::now()).position_trusted;
+        let trusted = lift.axis.status(Instant::now()).position_trusted;
         let keep = match self.workflow {
             Workflow::Setup { .. } => {
                 if enabled
@@ -1377,7 +1386,7 @@ impl Projection {
 
     /// Reconcile the workflow, show its LED colour, and replace the pending
     /// snapshot with the current projection.
-    fn publish(&mut self, lift: &mut LiftAxis, board: &mut Option<Box<dyn MachineBoard>>) -> bool {
+    fn publish(&mut self, lift: &mut LiftLink, board: &mut Option<Box<dyn MachineBoard>>) -> bool {
         self.reconcile(lift, board.is_some());
         // `ALL OFF` leaves the light alone, so a session that ends, blocks
         // or exits switches off the light it switched on.
@@ -1395,7 +1404,7 @@ impl Projection {
                 }
             }
         }
-        let led = self.workflow.led(lift.stop.status().is_some());
+        let led = self.workflow.led(lift.axis.stop_status().is_some());
         if let Some(board) = board.as_mut().filter(|_| self.shown_led != Some(led)) {
             // A dead board surfaces as `Lost`; the LED is only a projection.
             if let Err(error) = board.set_led(led) {
@@ -1411,7 +1420,7 @@ impl Projection {
             screen: self.project(),
             scan_readiness: self.readiness(lift, board.is_some()),
             lift_axis: lift.status(Instant::now()),
-            stop: lift.stop.status(),
+            stop: lift.axis.stop_status(),
             pressure_mbar: self.pressure_mbar,
         };
         self.revision += 1;
@@ -1435,193 +1444,117 @@ fn relays(
     }
 }
 
-/// The lift-axis submission port; `None` when there is no link.
-fn port(
-    link: &Option<(LinkHandle, LinkRunner)>,
-) -> impl FnMut(LinkCommand, Priority) -> Option<Ticket> + '_ {
-    move |command, priority| link.as_ref()?.0.submit(command, priority).ok()
-}
-
-/// The controller's view of the lift-axis link and the cross-board Stop.
-/// The link runs on its own threads; this folds its events into lift-axis
-/// policy and the next snapshot.
-struct LiftAxis {
+/// The controller's lift axis and the link it owns. The link runs on its own
+/// threads; this forwards its events to the lift axis and projects the link
+/// into the next snapshot.
+struct LiftLink {
     link: Option<(LinkHandle, LinkRunner)>,
-    ops: LiftOperations,
-    stop: StopControl,
-    /// The Stop status the last snapshot carried.
-    shown_stop: Option<StopStatus>,
-    /// The Stop status last logged.
-    logged_stop: Option<StopStatus>,
+    axis: LiftAxis,
     status: LiftAxisStatus,
     latest: Option<TelemetrySample>,
     /// When a snapshot last carried this projection.
     last_publish: Option<Instant>,
-    /// Lift operations that finished since the controller last asked.
-    finished: Vec<(OperationId, LiftOutcome)>,
-    /// Touchdowns that passed their Turn-blower cutoff since the controller last asked.
-    cutoffs: Vec<OperationId>,
 }
 
-impl LiftAxis {
+impl LiftLink {
+    /// Start the link and give its writer to the lift axis. Without a link
+    /// the lift axis still runs, with a closed writer, so Stop still works.
     fn start(
         profile: &PreparedMachineProfile,
+        config: LiftConfig,
         opener: Box<dyn FibreOpener>,
         events: Sender<Inbox>,
     ) -> Self {
-        let mut lift = Self {
-            link: None,
-            ops: LiftOperations::new(profile.profile()),
-            stop: StopControl::new(profile.profile()),
-            shown_stop: None,
-            logged_stop: None,
-            status: LiftAxisStatus::starting(),
-            latest: None,
-            last_publish: None,
-            finished: Vec::new(),
-            cutoffs: Vec::new(),
-        };
-        let config = match LinkConfig::new(link_settings(profile.profile())) {
-            Ok(config) => config,
+        let mut status = LiftAxisStatus::starting();
+        let link = match LinkConfig::new(link_settings(profile.profile())) {
             Err(error) => {
                 let reason = error.to_string();
                 log::error!("lift axis unavailable: {reason}");
-                lift.status = LiftAxisStatus::unavailable(reason);
-                return lift;
+                status = LiftAxisStatus::unavailable(reason);
+                None
             }
+            Ok(link_config) => match spawn_link(link_config, opener, events) {
+                Ok(link) => Some(link),
+                Err(error) => {
+                    let reason = format!("cannot start the lift-axis link: {error}");
+                    log::error!("{reason}");
+                    status = LiftAxisStatus::unavailable(reason);
+                    None
+                }
+            },
         };
-        match spawn_link(config, opener, events) {
-            Ok(link) => lift.link = Some(link),
-            Err(error) => {
-                let reason = format!("cannot start the lift-axis link: {error}");
-                log::error!("{reason}");
-                lift.status = LiftAxisStatus::unavailable(reason);
-            }
+        let (link, writer) = match link {
+            Some((handle, writer, runner)) => (Some((handle, runner)), writer),
+            None => (None, LinkWriter::closed()),
+        };
+        Self {
+            link,
+            axis: LiftAxis::new(config, writer),
+            status,
+            latest: None,
+            last_publish: None,
         }
-        lift
-    }
-
-    /// Latch Stop and fan it out to both boards.
-    fn stop(&mut self, now: Instant, cause: StopCause, relays: &mut Relays<'_>) {
-        let mut link = port(&self.link);
-        self.stop.stop(now, cause, &mut self.ops, &mut link, relays);
-        drop(link);
-        self.settle(now, relays);
     }
 
     /// Start native Home from idle. It never arms.
-    fn home(&mut self, now: Instant) -> Result<OperationId, LiftRejection> {
-        // Home commands no descent, so vacuum evidence is not needed.
-        self.begin(now, LiftRequest::Home, VacuumEvidence::NotConfirmedOff)
-    }
-
-    /// Start one lift operation.
-    fn begin(
+    fn home(
         &mut self,
         now: Instant,
-        request: LiftRequest,
-        vacuum: VacuumEvidence,
+        all_off: &mut AllOff<'_>,
     ) -> Result<OperationId, LiftRejection> {
-        let mut link = port(&self.link);
-        self.ops.start(now, request, vacuum, &mut link)
+        // Home commands no descent, so vacuum evidence is not needed.
+        self.axis.start(
+            now,
+            LiftRequest::Home,
+            VacuumEvidence::NotConfirmedOff,
+            all_off,
+        )
     }
 
-    /// Routinely cancel the running operation `id`.
-    fn cancel(&mut self, now: Instant, id: OperationId) {
-        let mut link = port(&self.link);
-        self.ops.cancel(now, id, &mut link);
+    fn clear_stop(&mut self, now: Instant, all_off: &mut AllOff<'_>) {
+        // A refusal is also recorded in the Stop status.
+        if let Err(refused) = self.axis.clear_stop(now, all_off) {
+            log::error!("Clear Stop refused: {refused:?}");
+        }
     }
 
     /// Write back the ODrive limits a Touchdown changed and wait for the
     /// result, at most [`EXIT_RESTORE_WAIT`]. Other messages are dropped:
     /// the controller is exiting.
-    fn restore_before_exit(&mut self, inbox: &Receiver<Inbox>, relays: &mut Relays<'_>) {
-        let mut link = port(&self.link);
-        let restoring = self.ops.restore_board_limits(&mut link);
-        drop(link);
+    fn restore_before_exit(&mut self, inbox: &Receiver<Inbox>, all_off: &mut AllOff<'_>) {
+        let restoring = self.axis.restore_board_limits(Instant::now(), all_off);
         let deadline = Instant::now() + EXIT_RESTORE_WAIT;
-        while restoring && self.ops.restoring_board_limits() {
+        while restoring && self.axis.status(Instant::now()).restoring_board_limits {
             // Queued messages never extend the wait past its deadline.
             let left = deadline.saturating_duration_since(Instant::now());
             let message = match inbox.recv_timeout(left) {
                 Ok(message) if !left.is_zero() => message,
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {
                     log::warn!("Exit did not wait for the ODrive limits to be restored");
-                    return;
+                    break;
                 }
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => break,
             };
             if let Inbox::Link(event) = message {
-                self.handle(Instant::now(), &event, relays);
-                self.apply(event);
+                self.handle(Instant::now(), event, all_off);
             }
         }
-    }
-
-    /// Lift operations that finished since the last call.
-    fn take_finished(&mut self) -> Vec<(OperationId, LiftOutcome)> {
-        std::mem::take(&mut self.finished)
-    }
-
-    /// Touchdowns that passed their Turn-blower cutoff since the last call.
-    fn take_cutoffs(&mut self) -> Vec<OperationId> {
-        std::mem::take(&mut self.cutoffs)
-    }
-
-    fn clear_stop(&mut self, now: Instant) {
-        let mut link = port(&self.link);
-        // A refusal is also recorded in the Stop status.
-        if let Err(refused) = self.stop.clear(now, &mut self.ops, &mut link) {
-            log::error!("Clear Stop refused: {refused:?}");
-        }
-    }
-
-    /// Feed one link event to lift-axis policy; true when the Stop changed.
-    fn handle(&mut self, now: Instant, event: &LinkEvent, relays: &mut Relays<'_>) -> bool {
-        let mut link = port(&self.link);
-        self.ops.handle_link_event(now, event, &mut link);
-        drop(link);
-        self.settle(now, relays);
-        self.stop_changed()
-    }
-
-    /// Process deadlines; true when the Stop changed.
-    fn poll(&mut self, now: Instant, relays: &mut Relays<'_>) -> bool {
-        let mut link = port(&self.link);
-        self.ops.poll(now, &mut link);
-        drop(link);
-        self.settle(now, relays);
-        self.stop_changed()
-    }
-
-    fn settle(&mut self, now: Instant, relays: &mut Relays<'_>) {
-        while let Some(event) = self.ops.take_event() {
+        // Nothing acts on these any more, but they are still logged.
+        for event in self.take_events() {
             log_lift_event(&event);
-            self.stop.note(&event);
-            match event {
-                LiftEvent::Finished { id, outcome, .. } => self.finished.push((id, outcome)),
-                LiftEvent::TurnBlowerCutoff { id } => self.cutoffs.push(id),
-            }
-        }
-        self.stop.observe(now, &self.ops, relays);
-        let stop = self.stop.status();
-        if stop != self.logged_stop {
-            log_stop_change(self.logged_stop.as_ref(), stop.as_ref());
-            self.logged_stop = stop;
         }
     }
 
-    fn stop_changed(&self) -> bool {
-        self.stop.status() != self.shown_stop
+    /// Feed one link event to the lift axis and the projection; true when a
+    /// snapshot should be published for the projection.
+    fn handle(&mut self, now: Instant, event: LinkEvent, all_off: &mut AllOff<'_>) -> bool {
+        self.axis.handle_link_event(now, &event, all_off);
+        self.apply(event) || self.refresh_due(now)
     }
 
-    /// The earliest lift-axis or Stop deadline.
-    fn next_wakeup(&self) -> Option<Instant> {
-        self.ops
-            .next_wakeup()
-            .into_iter()
-            .chain(self.stop.next_wakeup())
-            .min()
+    /// The lift axis's events since the last call, in order.
+    fn take_events(&mut self) -> Vec<LiftEvent> {
+        std::iter::from_fn(|| self.axis.take_event()).collect()
     }
 
     fn reconnect(&self) {
@@ -1631,7 +1564,7 @@ impl LiftAxis {
         }
     }
 
-    /// Fold one link event in; true when a snapshot should be published.
+    /// Fold one link event into the projection; true when a snapshot should be published.
     fn apply(&mut self, event: LinkEvent) -> bool {
         match event {
             LinkEvent::Status(LinkStatus {
@@ -1679,7 +1612,6 @@ impl LiftAxis {
 
     fn status(&mut self, now: Instant) -> LiftAxisStatus {
         self.last_publish = Some(now);
-        self.shown_stop = self.stop.status();
         let mut status = self.status.clone();
         status.telemetry = self
             .latest
@@ -1716,6 +1648,9 @@ fn log_lift_event(event: &LiftEvent) {
         }
         LiftEvent::TurnBlowerCutoff { id } => {
             log::debug!("lift operation {id:?} passed the Turn blower cutoff")
+        }
+        LiftEvent::StopChanged { previous, current } => {
+            log_stop_change(previous.as_ref(), current.as_ref())
         }
     }
 }

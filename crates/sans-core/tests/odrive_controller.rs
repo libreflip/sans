@@ -13,8 +13,8 @@ use sans_core::{
     bootstrap, CameraCaptureError, CameraRole, CapturePairMachine, CapturedFrame, ControllerHandle,
     ControllerIntent, MachineBoard, MachineEvent, MachineFactory, MachineScreen, OpenedBoard,
     PreparedMachineProfile, RoleCamera, ScanReadiness, SetupBlocker, SetupDiagnostic, SetupState,
-    StopCause, StopVerdict,
 };
+use sans_lift::{StopCause, StopVerdict};
 use sans_odrive::fake_fibre::*;
 use sans_odrive::{FibreOpener, LinkPhase};
 use support::{recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS};
