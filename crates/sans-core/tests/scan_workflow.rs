@@ -5,26 +5,27 @@
 //! Fake-backed host behaviour only: a fake Fibre board, a recording
 //! Monospace, scripted cameras and a temporary storage root.
 
-mod support;
-
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use sans_camera::{
+    CameraCaptureError, CameraRole, CapturePair, CapturePairError, CapturedFrame, CropGeometry,
+};
+use sans_core::test_support::{
+    recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS, VALID_PROFILE,
+};
 use sans_core::{
-    bootstrap, CameraCaptureError, CameraRole, CapturePair, CapturePairError, CaptureStatus,
-    CapturedFrame, ControllerHandle, ControllerIntent, ControllerMachine, ControllerSnapshot,
-    CropGeometry, Led, MachineBoard, MachineEvent, MachineFactory, MachineScreen, OpenedBoard,
-    PreparedMachineProfile, Relay, ScanReadiness, SetupBlocker, SetupDiagnostic, SetupState,
+    bootstrap, CaptureStatus, ControllerHandle, ControllerIntent, ControllerMachine,
+    ControllerSnapshot, Led, MachineBoard, MachineEvent, MachineFactory, MachineScreen,
+    OpenedBoard, PreparedMachineProfile, Relay, ScanReadiness, SetupBlocker, SetupDiagnostic,
+    SetupState,
 };
 use sans_lift::{StopCause, StopVerdict};
 use sans_odrive::fake_fibre::*;
 use sans_odrive::{FibreOpener, LinkPhase};
-use support::{recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS};
-
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
 
 /// Board commands and captures in the order they happened.
 type Log = Arc<Mutex<Vec<String>>>;

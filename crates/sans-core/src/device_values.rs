@@ -7,10 +7,33 @@
 
 use std::time::Duration;
 
+use sans_camera::{CameraRole, CameraSettings, CropGeometry};
 use sans_lift::{AxisSettings, LiftSettings, MotionSettings};
 use sans_odrive::{AxisDirection, AxisGeometry, LinkSettings};
 
 use crate::config::{LiftAxisProfile, LiftDirection, MachineProfile};
+
+/// One Camera role's plain values from a validated profile.
+pub fn camera_settings(profile: &MachineProfile, role: CameraRole) -> CameraSettings {
+    let camera = match role {
+        CameraRole::Left => &profile.cameras.left,
+        CameraRole::Right => &profile.cameras.right,
+    };
+    let crop = camera.crop;
+    CameraSettings {
+        rotation_degrees: camera.rotation_degrees,
+        crop: CropGeometry {
+            x: crop.x,
+            y: crop.y,
+            width: crop.width,
+            height: crop.height,
+        },
+        exposure_100us: camera.exposure_100us,
+        white_balance_kelvin: camera.white_balance_kelvin,
+        gain: camera.gain,
+        capture_limit: Duration::from_millis(profile.timeouts.camera_capture_ms),
+    }
+}
 
 /// The ODrive link's plain values from a validated profile.
 pub fn link_settings(profile: &MachineProfile) -> LinkSettings {

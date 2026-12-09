@@ -1,0 +1,22 @@
+[package]
+name = "sans-camera"
+description = "Camera roles, Captured frames and V4L2 acquisition up to the Capture pair"
+edition = "2021"
+version = "0.1.0"
+
+[features]
+# The scripted camera, for tests in this and other crates.
+test-support = []
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+thiserror = "2"
+zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rscam = "0.5"
+
+[dev-dependencies]
+sans-camera = { path = ".", features = ["test-support"] }
+tempfile = "3"

@@ -14,7 +14,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use serde::Serialize;
 
-use crate::camera::{CapturePair, CapturedFrame};
+use sans_camera::{CapturePair, CapturedFrame};
 
 /// The attempt log's file name inside a Scan session directory.
 /// The Scan session's append-only JSON Lines log (`scan.jsonl`, libreflip/sans#48).
@@ -141,7 +141,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::{CameraRole, CropGeometry};
+    use sans_camera::{CameraRole, CropGeometry};
 
     fn pair() -> Arc<CapturePair> {
         let frame = |role, value| {

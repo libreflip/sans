@@ -4,24 +4,26 @@ description = "A comprehensive software for running camera enabled workflows, in
 edition = "2021"
 version = "0.1.0"
 
+[features]
+# The controller stand-ins and the valid profile fixture, for tests in this
+# and other crates. They script Cameras and the ODrive with those crates'
+# own stand-ins.
+test-support = ["sans-camera/test-support", "sans-odrive/test-support"]
+
 [dependencies]
 # Serialisation/ Deserialisation
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.9"
+sans-camera = { path = "../sans-camera" }
 sans-lift = { path = "../sans-lift" }
 sans-odrive = { path = "../sans-odrive" }
 thiserror = "2"
 log = "0.4"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-zune-jpeg = "0.5"
 chrono = "0.4"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rscam = "0.5"
-libc = "0.2"
-
 [dev-dependencies]
+sans-core = { path = ".", features = ["test-support"] }
 sans-lift = { path = "../sans-lift", features = ["test-support"] }
-sans-odrive = { path = "../sans-odrive", features = ["test-support"] }
