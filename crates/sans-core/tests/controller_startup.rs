@@ -1,5 +1,3 @@
-mod support;
-
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -7,13 +5,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
+use sans_camera::{CapturePair, CapturePairError};
+use sans_core::test_support::{recv_until, VALID_PROFILE};
 use sans_core::{
-    bootstrap, CapturePair, CapturePairError, ControllerClosed, ControllerHandle, ControllerIntent,
-    ControllerMachine, MachineEvent, MachineFactory, MachineScreen, PreparedMachineProfile,
-    SetupBlocker, SetupDiagnostic, SetupState,
+    bootstrap, ControllerClosed, ControllerHandle, ControllerIntent, ControllerMachine,
+    MachineEvent, MachineFactory, MachineScreen, PreparedMachineProfile, SetupBlocker,
+    SetupDiagnostic, SetupState,
 };
 
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
 type OpenThreads = Arc<Mutex<Vec<(ThreadId, Option<String>)>>>;
 
 #[derive(Clone)]
@@ -193,7 +192,7 @@ fn assert_polling_controller_blocks(
         .send(MachineEvent::Lost(SetupBlocker::new(failure)))
         .unwrap();
     // Lift-axis status snapshots keep the Ready screen; wait for the Setup change.
-    let blocked = support::recv_until(controller, |snapshot| {
+    let blocked = recv_until(controller, |snapshot| {
         !matches!(
             snapshot.screen,
             MachineScreen::Setup(SetupState::Ready { .. })
@@ -310,7 +309,7 @@ fn typed_intent_drives_fake_backed_controller_thread_end_to_end() {
     assert_eq!(opened_on[0].1.as_deref(), Some("sans-machine"));
 
     controller.send(ControllerIntent::Exit).unwrap();
-    let exited = support::recv_until(&controller, |snapshot| {
+    let exited = recv_until(&controller, |snapshot| {
         snapshot.screen == MachineScreen::Exited
     });
     assert_eq!(exited.screen, MachineScreen::Exited);
@@ -450,7 +449,7 @@ fn controller_rejects_intents_after_exit_is_accepted() {
         controller.send(ControllerIntent::CapturePair),
         Err(ControllerClosed)
     );
-    let exited = support::recv_until(&controller, |snapshot| {
+    let exited = recv_until(&controller, |snapshot| {
         snapshot.screen == MachineScreen::Exited
     });
     assert_eq!(exited.screen, MachineScreen::Exited);

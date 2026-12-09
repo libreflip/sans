@@ -3,17 +3,17 @@
 //! The first-start template is uncommissioned on purpose and fails profile
 //! validation before any mapping, so it is not part of these tests.
 
-mod support;
-
 use std::fs;
 use std::time::Duration;
 
-use sans_core::{lift_settings, link_settings, prepare_machine_profile, PreparedMachineProfile};
+use sans_camera::{CameraOpenError, CameraRole, CameraSettings, CropGeometry};
+use sans_core::test_support::{LIFT_AXIS, VALID_PROFILE};
+use sans_core::{
+    camera_settings, lift_settings, link_settings, prepare_machine_profile, PreparedMachineProfile,
+    SetupBlocker,
+};
 use sans_lift::{fixture, LiftConfig};
 use sans_odrive::{AxisDirection, AxisGeometry, LinkConfig, LinkSettings};
-use support::LIFT_AXIS;
-
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
 
 fn prepared(text: &str) -> PreparedMachineProfile {
     let temp = tempfile::tempdir().unwrap();
@@ -99,4 +99,63 @@ fn profile_without_a_commissioned_lift_axis_maps_to_no_lift_axis() {
 
     assert_eq!(settings.axis, None);
     assert!(LiftConfig::new(settings).is_ok());
+}
+
+#[test]
+fn fixture_profile_maps_each_camera_role_to_settings_the_camera_accepts() {
+    let profile = prepared(VALID_PROFILE);
+
+    let left = camera_settings(profile.profile(), CameraRole::Left);
+    let right = camera_settings(profile.profile(), CameraRole::Right);
+
+    assert_eq!(
+        left,
+        CameraSettings {
+            rotation_degrees: 90,
+            crop: CropGeometry {
+                x: 10,
+                y: 20,
+                width: 2000,
+                height: 3600,
+            },
+            exposure_100us: Some(150),
+            white_balance_kelvin: Some(4600),
+            gain: Some(32),
+            capture_limit: Duration::from_millis(5000),
+        }
+    );
+    assert_eq!(
+        right,
+        CameraSettings {
+            rotation_degrees: 270,
+            crop: CropGeometry {
+                x: 30,
+                y: 40,
+                width: 1900,
+                height: 3500,
+            },
+            exposure_100us: None,
+            white_balance_kelvin: None,
+            gain: None,
+            capture_limit: Duration::from_millis(5000),
+        }
+    );
+    assert_eq!(left.check(), Ok(()));
+    assert_eq!(right.check(), Ok(()));
+}
+
+#[test]
+fn camera_open_error_becomes_a_setup_blocker_with_the_same_message() {
+    let error = CameraOpenError::Device {
+        role: CameraRole::Right,
+        path: "/dev/video2".into(),
+        detail: "does not expose MJPEG".into(),
+    };
+
+    let blocker = SetupBlocker::from(error);
+
+    assert_eq!(
+        blocker.summary,
+        "Right Camera device /dev/video2 does not expose MJPEG"
+    );
 }

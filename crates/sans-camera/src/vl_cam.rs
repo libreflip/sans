@@ -1,4 +1,4 @@
-//! Linux V4L2 adapters for the fixed Sans Camera profile.
+//! Linux V4L2 acquisition for the fixed Sans Camera profile.
 
 use std::fs;
 use std::io;
@@ -6,118 +6,26 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::{
+    acquisition::{capture_fresh_frame, CAPTURE_BUFFERS},
+    jpeg::decode_camera_jpeg,
+    CameraCaptureError, CameraOpenError, CameraRole, CameraSettings, CapturedFrame, RoleCamera,
+};
 use rscam::{
     Camera, Config, CtrlData, IntervalInfo, ResolutionInfo, CID_AUTOGAIN, CID_AUTO_WHITE_BALANCE,
     CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO, CID_GAIN, CID_WHITE_BALANCE_TEMPERATURE,
     EXPOSURE_MANUAL,
 };
-use thiserror::Error;
-
-use super::{
-    acquisition::{capture_fresh_frame, CAPTURE_BUFFERS},
-    jpeg::decode_camera_jpeg,
-    resolve_live_camera_identities, resolve_live_camera_identity, CameraCaptureError, CameraRole,
-    CapturePairMachine, CapturedFrame, RoleCamera,
-};
-use crate::config::{CameraRoleProfile, PreparedMachineProfile};
-use crate::controller::{MachineFactory, SetupBlocker, SetupDiagnostic};
 
 const FRAME_WIDTH: u32 = 3840;
 const FRAME_HEIGHT: u32 = 2160;
 const MJPEG: &[u8; 4] = b"MJPG";
 
-/// Opens the two commissioned V4L2 Camera identities on the controller thread.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct V4lCameraMachineFactory;
-
-/// Failure from the non-persistent single-role Camera diagnostic path.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
-pub enum CameraDiagnosticError {
-    /// The configured Camera identity or fixed profile is not ready.
-    #[error("{0}")]
-    Setup(String),
-    /// Acquisition, decode, rotation, or crop processing failed.
-    #[error(transparent)]
-    Capture(#[from] CameraCaptureError),
-}
-
-impl From<SetupBlocker> for CameraDiagnosticError {
-    fn from(blocker: SetupBlocker) -> Self {
-        Self::Setup(blocker.summary)
-    }
-}
-
-/// Capture one configured Camera role for a standalone diagnostic.
-///
-/// The caller decides whether and where to write the owned post-rotation frame.
-pub fn capture_configured_camera(
-    prepared: &PreparedMachineProfile,
-    role: CameraRole,
-) -> Result<CapturedFrame, CameraDiagnosticError> {
-    let profile = match role {
-        CameraRole::Left => &prepared.profile().cameras.left,
-        CameraRole::Right => &prepared.profile().cameras.right,
-    };
-    let path = resolve_live_camera_identity(role, Path::new(&profile.identity))?;
-    let mut camera = V4lRoleCamera::open(role, &path, profile, capture_limit(prepared))?;
-    camera.capture().map_err(CameraDiagnosticError::from)
-}
-
-impl MachineFactory for V4lCameraMachineFactory {
-    type Machine = CapturePairMachine;
-
-    fn odrive_opener(&mut self) -> Box<dyn sans_odrive::FibreOpener> {
-        Box::new(sans_odrive::UsbFibreOpener)
-    }
-
-    fn open(
-        self,
-        prepared: &PreparedMachineProfile,
-    ) -> Result<(Self::Machine, Vec<SetupDiagnostic>), Vec<SetupBlocker>> {
-        let cameras = &prepared.profile().cameras;
-        let (left_path, right_path) = resolve_live_camera_identities(
-            Path::new(&cameras.left.identity),
-            Path::new(&cameras.right.identity),
-        )?;
-        let limit = capture_limit(prepared);
-        let left = V4lRoleCamera::open(CameraRole::Left, &left_path, &cameras.left, limit);
-        let right = V4lRoleCamera::open(CameraRole::Right, &right_path, &cameras.right, limit);
-        let mut blockers = Vec::new();
-        if let Err(blocker) = &left {
-            blockers.push(blocker.clone());
-        }
-        if let Err(blocker) = &right {
-            blockers.push(blocker.clone());
-        }
-        if !blockers.is_empty() {
-            return Err(blockers);
-        }
-
-        let machine = CapturePairMachine::new(Box::new(left.unwrap()), Box::new(right.unwrap()))
-            .map_err(|error| vec![SetupBlocker::new(error.to_string())])?;
-        Ok((
-            machine,
-            vec![
-                SetupDiagnostic::ready("Left Camera", format!("Ready at {}", left_path.display())),
-                SetupDiagnostic::ready(
-                    "Right Camera",
-                    format!("Ready at {}", right_path.display()),
-                ),
-            ],
-        ))
-    }
-}
-
-/// The profile's `timeouts.camera_capture_ms`.
-fn capture_limit(prepared: &PreparedMachineProfile) -> Duration {
-    Duration::from_millis(prepared.profile().timeouts.camera_capture_ms)
-}
-
-struct V4lRoleCamera {
+/// One open V4L2 Camera role, fixed to 3840x2160 MJPEG.
+pub struct V4lCamera {
     role: CameraRole,
     path: PathBuf,
-    profile: CameraRoleProfile,
-    capture_limit: Duration,
+    settings: CameraSettings,
     /// None after a failed frame; the next capture opens the device again.
     stream: Option<Stream>,
 }
@@ -130,19 +38,22 @@ struct Stream {
     fd: RawFd,
 }
 
-impl V4lRoleCamera {
-    fn open(
+impl V4lCamera {
+    /// Check `settings`, then open the device node at `path` for `role`,
+    /// check and fix its profile and start streaming.
+    pub fn open(
         role: CameraRole,
         path: &Path,
-        profile: &CameraRoleProfile,
-        capture_limit: Duration,
-    ) -> Result<Self, SetupBlocker> {
-        let stream = open_stream(role, path, profile)?;
+        settings: &CameraSettings,
+    ) -> Result<Self, CameraOpenError> {
+        settings
+            .check()
+            .map_err(|problem| CameraOpenError::Settings { role, problem })?;
+        let stream = open_stream(role, path, settings)?;
         Ok(Self {
             role,
             path: path.to_path_buf(),
-            profile: profile.clone(),
-            capture_limit,
+            settings: settings.clone(),
             stream: Some(stream),
         })
     }
@@ -152,18 +63,14 @@ impl V4lRoleCamera {
 fn open_stream(
     role: CameraRole,
     path: &Path,
-    profile: &CameraRoleProfile,
-) -> Result<Stream, SetupBlocker> {
-    let blocker = |detail: String| {
-        SetupBlocker::new(format!("{role} Camera device {} {detail}", path.display()))
-    };
+    settings: &CameraSettings,
+) -> Result<Stream, CameraOpenError> {
+    let blocker = |detail: String| device_error(role, path, detail);
     let before = device_handles(path)
         .map_err(|error| blocker(format!("cannot be found in /proc/self/fd: {error}")))?;
-    let path_text = path.to_str().ok_or_else(|| {
-        SetupBlocker::new(format!(
-            "{role} Camera device path {} is not valid UTF-8",
-            path.display()
-        ))
+    let path_text = path.to_str().ok_or_else(|| CameraOpenError::PathNotUtf8 {
+        role,
+        path: path.to_path_buf(),
     })?;
     let mut backend =
         Camera::new(path_text).map_err(|error| blocker(format!("cannot be opened: {error}")))?;
@@ -172,7 +79,7 @@ fn open_stream(
     let fd = opened_handle(&before, &after)
         .ok_or_else(|| blocker("opened, but has no single new handle in /proc/self/fd".into()))?;
     verify_fixed_profile(role, path, &backend)?;
-    apply_fixed_controls(role, path, &backend, profile)?;
+    apply_fixed_controls(role, path, &backend, settings)?;
     let interval = select_interval(role, path, &backend)?;
     backend
         .start(&capture_config(interval))
@@ -180,7 +87,15 @@ fn open_stream(
     Ok(Stream { backend, fd })
 }
 
-impl RoleCamera for V4lRoleCamera {
+fn device_error(role: CameraRole, path: &Path, detail: String) -> CameraOpenError {
+    CameraOpenError::Device {
+        role,
+        path: path.to_path_buf(),
+        detail,
+    }
+}
+
+impl RoleCamera for V4lCamera {
     fn role(&self) -> CameraRole {
         self.role
     }
@@ -189,14 +104,14 @@ impl RoleCamera for V4lRoleCamera {
         let stream = match &mut self.stream {
             Some(stream) => stream,
             stream => {
-                stream.insert(open_stream(self.role, &self.path, &self.profile).map_err(
-                    |blocker| CameraCaptureError::acquisition(self.role, blocker.summary),
+                stream.insert(open_stream(self.role, &self.path, &self.settings).map_err(
+                    |error| CameraCaptureError::acquisition(self.role, error.to_string()),
                 )?)
             }
         };
-        let deadline = Instant::now() + self.capture_limit;
+        let deadline = Instant::now() + self.settings.capture_limit;
         let frame = match capture_fresh_frame(|| {
-            wait_for_frame(stream.fd, deadline, self.capture_limit)?;
+            wait_for_frame(stream.fd, deadline, self.settings.capture_limit)?;
             stream.backend.capture()
         }) {
             Ok(frame) => frame,
@@ -242,8 +157,8 @@ impl RoleCamera for V4lRoleCamera {
             decoded.height(),
             decoded.into_raw(),
             captured_at,
-            self.profile.rotation_degrees,
-            self.profile.crop,
+            self.settings.rotation_degrees,
+            self.settings.crop,
         )
         .map_err(|error| CameraCaptureError::Geometry {
             role: self.role,
@@ -334,38 +249,32 @@ fn verify_fixed_profile(
     role: CameraRole,
     path: &Path,
     backend: &Camera,
-) -> Result<(), SetupBlocker> {
+) -> Result<(), CameraOpenError> {
     let formats = backend
         .formats()
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            SetupBlocker::new(format!(
-                "{role} Camera device {} cannot list pixel formats: {error}",
-                path.display()
-            ))
-        })?;
+        .map_err(|error| device_error(role, path, format!("cannot list pixel formats: {error}")))?;
     if !formats.iter().any(|format| format.format == *MJPEG) {
-        return Err(SetupBlocker::new(format!(
-            "{role} Camera device {} does not expose MJPEG",
-            path.display()
-        )));
+        return Err(device_error(role, path, "does not expose MJPEG".into()));
     }
     let resolutions = backend.resolutions(MJPEG).map_err(|error| {
-        SetupBlocker::new(format!(
-            "{role} Camera device {} cannot list MJPEG resolutions: {error}",
-            path.display()
-        ))
+        device_error(
+            role,
+            path,
+            format!("cannot list MJPEG resolutions: {error}"),
+        )
     })?;
     if !resolution_supported(&resolutions, (FRAME_WIDTH, FRAME_HEIGHT)) {
-        return Err(SetupBlocker::new(format!(
-            "{role} Camera device {} does not expose 3840x2160 MJPEG",
-            path.display()
-        )));
+        return Err(device_error(
+            role,
+            path,
+            "does not expose 3840x2160 MJPEG".into(),
+        ));
     }
     Ok(())
 }
 
-/// Fixes the image controls the profile names; omitted ones keep the Camera's own behaviour.
+/// Fixes the image controls the settings name; omitted ones keep the Camera's own behaviour.
 ///
 /// Every value is checked against its control's reported type, range and step before any control
 /// is written, so a value outside what the Camera reports leaves all of its controls as they were.
@@ -374,11 +283,9 @@ fn apply_fixed_controls(
     role: CameraRole,
     path: &Path,
     backend: &Camera,
-    profile: &CameraRoleProfile,
-) -> Result<(), SetupBlocker> {
-    let blocker = |detail: String| {
-        SetupBlocker::new(format!("{role} Camera device {} {detail}", path.display()))
-    };
+    settings: &CameraSettings,
+) -> Result<(), CameraOpenError> {
+    let blocker = |detail: String| device_error(role, path, detail);
     let check = |id: u32, control: &str, field: &str, value: u32| {
         let control = backend
             .get_control(id)
@@ -399,7 +306,7 @@ fn apply_fixed_controls(
         Err(error) => Err(blocker(format!("cannot query {what}: {error}"))),
     };
 
-    if let Some(exposure) = profile.exposure_100us {
+    if let Some(exposure) = settings.exposure_100us {
         check(
             CID_EXPOSURE_ABSOLUTE,
             "absolute exposure",
@@ -407,7 +314,7 @@ fn apply_fixed_controls(
             exposure,
         )?;
     }
-    if let Some(kelvin) = profile.white_balance_kelvin {
+    if let Some(kelvin) = settings.white_balance_kelvin {
         check(
             CID_WHITE_BALANCE_TEMPERATURE,
             "white balance temperature",
@@ -415,11 +322,11 @@ fn apply_fixed_controls(
             kelvin,
         )?;
     }
-    if let Some(gain) = profile.gain {
+    if let Some(gain) = settings.gain {
         check(CID_GAIN, "gain", "gain", gain)?;
     }
 
-    if let Some(exposure) = profile.exposure_100us {
+    if let Some(exposure) = settings.exposure_100us {
         set(
             CID_EXPOSURE_AUTO,
             i64::from(EXPOSURE_MANUAL),
@@ -431,7 +338,7 @@ fn apply_fixed_controls(
             &format!("exposure_100us {exposure}"),
         )?;
     }
-    if let Some(kelvin) = profile.white_balance_kelvin {
+    if let Some(kelvin) = settings.white_balance_kelvin {
         disable_if_present(CID_AUTO_WHITE_BALANCE, "automatic white balance")?;
         set(
             CID_WHITE_BALANCE_TEMPERATURE,
@@ -439,7 +346,7 @@ fn apply_fixed_controls(
             &format!("white_balance_kelvin {kelvin}"),
         )?;
     }
-    if let Some(gain) = profile.gain {
+    if let Some(gain) = settings.gain {
         disable_if_present(CID_AUTOGAIN, "automatic gain")?;
         set(CID_GAIN, i64::from(gain), &format!("gain {gain}"))?;
     }
@@ -494,21 +401,23 @@ fn select_interval(
     role: CameraRole,
     path: &Path,
     backend: &Camera,
-) -> Result<(u32, u32), SetupBlocker> {
+) -> Result<(u32, u32), CameraOpenError> {
     let intervals = backend
         .intervals(MJPEG, (FRAME_WIDTH, FRAME_HEIGHT))
         .map_err(|error| {
-            SetupBlocker::new(format!(
-                "{role} Camera device {} cannot list 3840x2160 MJPEG frame intervals: {error}",
-                path.display()
-            ))
+            device_error(
+                role,
+                path,
+                format!("cannot list 3840x2160 MJPEG frame intervals: {error}"),
+            )
         })?;
     match intervals {
         IntervalInfo::Discretes(intervals) => intervals.first().copied().ok_or_else(|| {
-            SetupBlocker::new(format!(
-                "{role} Camera device {} exposes no 3840x2160 MJPEG frame interval",
-                path.display()
-            ))
+            device_error(
+                role,
+                path,
+                "exposes no 3840x2160 MJPEG frame interval".into(),
+            )
         }),
         IntervalInfo::Stepwise { min, .. } => Ok(min),
     }

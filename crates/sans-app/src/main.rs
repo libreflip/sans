@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use clap::Parser;
 use sans::{window_request, SansApp, Startup};
+use sans_camera::{capture_lit_pair, CapturePair, CapturePairError, CAPTURE_LIGHT_SETTLE};
+#[cfg(not(target_os = "linux"))]
+use sans_camera::{CameraCaptureError, CameraRole};
 #[cfg(target_os = "linux")]
 use sans_core::V4lCameraMachineFactory;
 use sans_core::{
-    bootstrap, capture_lit_pair, CapturePair, CapturePairError, ControllerMachine, Led,
-    MachineBoard, MachineEvent, MachineFactory, OpenedBoard, PreparedMachineProfile, Relay,
-    SetupBlocker, SetupDiagnostic, StartupError, CAPTURE_LIGHT_SETTLE,
+    bootstrap, ControllerMachine, Led, MachineBoard, MachineEvent, MachineFactory, OpenedBoard,
+    PreparedMachineProfile, Relay, SetupBlocker, SetupDiagnostic, StartupError,
 };
-#[cfg(not(target_os = "linux"))]
-use sans_core::{CameraCaptureError, CameraRole};
 use sans_monospace::{MonospaceClient, MonospaceConnection, MonospaceEventKind, MonospaceFault};
 
 const MONOSPACE_BOOT_DELAY: Duration = Duration::from_millis(2_500);

@@ -7,7 +7,7 @@
 
 use std::time::SystemTime;
 
-use sans_core::{CameraRole, CapturedFrame, CropGeometry};
+use sans_camera::{CameraRole, CapturedFrame, CropGeometry};
 
 /// Thickness of each edge band in source pixels.
 pub const BAND: u32 = 12;

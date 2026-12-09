@@ -2881,6 +2881,7 @@ dependencies = [
  "image",
  "log",
  "pollster",
+ "sans-camera",
  "sans-core",
  "sans-lift",
  "sans-monospace",
@@ -2890,14 +2891,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sans-camera"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libc",
+ "rscam",
+ "sans-camera",
+ "tempfile",
+ "thiserror 2.0.19",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "sans-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "image",
- "libc",
  "log",
- "rscam",
+ "sans-camera",
+ "sans-core",
  "sans-lift",
  "sans-odrive",
  "serde",
@@ -2905,7 +2919,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.19",
  "toml 0.9.12+spec-1.1.0",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -2918,6 +2931,7 @@ dependencies = [
  "ctrlc",
  "env_logger",
  "image",
+ "sans-camera",
  "sans-core",
  "sans-lift",
  "sans-monospace",

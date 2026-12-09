@@ -1,9 +1,16 @@
-//! Shared integration-test support.
-#![allow(dead_code)]
+//! Controller stand-ins and the valid profile fixture, behind the
+//! `test-support` feature, for tests in this and other crates.
+//!
+//! Enable the feature only from dev-dependencies, so release builds contain
+//! no stand-in.
 
 use std::time::{Duration, Instant};
 
-use sans_core::{ControllerHandle, ControllerSnapshot};
+use crate::{ControllerHandle, ControllerSnapshot, MachineBoard, MachineEvent, Relay};
+
+/// A complete Machine profile that passes validation. Its `[odrive]` section
+/// has no commissioned lift axis; append [`LIFT_AXIS`] for one.
+pub const VALID_PROFILE: &str = include_str!("../tests/fixtures/valid-sans.toml");
 
 /// Receive snapshots until one satisfies `predicate`, within one second.
 ///
@@ -78,4 +85,34 @@ pub fn with_relaxed_timing(profile: &str) -> String {
             assert_ne!(replaced, profile, "{from}");
             replaced
         })
+}
+
+/// A Monospace that answers every command and never reports an event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QuietBoard;
+
+impl MachineBoard for QuietBoard {
+    fn all_off(&mut self, _within: Duration) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Option<MachineEvent> {
+        None
+    }
+
+    fn set_light(&mut self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_relay(&mut self, _relay: Relay, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn read_pressure(&mut self) -> Result<f32, String> {
+        Ok(1_000.0)
+    }
+
+    fn set_pressure_stream(&mut self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
 }

@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
+use sans_camera::{CapturePair, CapturedFrame, PreviewImage};
 use sans_core::{
-    CapturePair, CapturePreview, CaptureStatus, CapturedFrame, ControllerClosed, ControllerHandle,
-    ControllerIntent, PreviewImage,
+    CapturePreview, CaptureStatus, ControllerClosed, ControllerHandle, ControllerIntent,
 };
 use sans_lift::StopStatus;
 
@@ -384,7 +384,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::SystemTime;
 
-    use sans_core::{CameraRole, CapturePair, CapturedFrame, CropGeometry};
+    use sans_camera::{CameraRole, CapturePair, CapturedFrame, CropGeometry};
 
     use super::{
         full_page_layout, native_detail_layout, snap_to_physical_pixels, sync_preview_textures,

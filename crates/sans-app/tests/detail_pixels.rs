@@ -7,7 +7,7 @@
 mod support;
 
 use eframe::egui;
-use sans_core::CameraRole;
+use sans_camera::CameraRole;
 use support::fixtures::{
     crop_smaller_than_tile, portrait_full_frame, portrait_without_left_detail, Fixture,
 };
