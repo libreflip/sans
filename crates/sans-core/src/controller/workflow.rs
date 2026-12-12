@@ -53,7 +53,8 @@ impl Workflow {
     }
 
     /// The intent the physical button stands for in this state: New Book
-    /// from Idle, Start from Ready and Stop while the machine is active.
+    /// from Idle or Book aborted, Start from Ready and Stop while the
+    /// machine is active.
     /// Elsewhere the button is inert.
     pub(super) fn button_intent(&self) -> Option<ControllerIntent> {
         match self {
