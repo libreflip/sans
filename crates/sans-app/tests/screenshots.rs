@@ -63,6 +63,11 @@ fn write_headless_fixture_renders() {
     session.tap_label("Start");
     session.wait_for_label("Left Full-page preview");
     shoot(&mut session, "scanning");
+    session.tap_label("Session");
+    shoot(&mut session, "session");
+    session.tap_label("Stop");
+    session.wait_for_label("Stop confirmed");
+    shoot(&mut session, "confirmed-stop");
 
     // A latched Stop. The fixture Machine has no Monospace, so it is Unconfirmed.
     let renderer = renderer("headless fixture renders")

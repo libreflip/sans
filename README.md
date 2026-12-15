@@ -27,7 +27,11 @@ Start the native application with the normal Machine-profile path:
 cargo run -p sans
 ```
 
-Sans opens maximized with its window decorations, so the desktop decides the usable size after its title bar and menu bar. It respects the desktop's scale factor. On a desktop it runs in a normal resizable window at any size down to 280x240 points. Every screen keeps its status line at the top and its actions, such as Capture pair and Exit, in a bar at the bottom. Everything between scrolls by finger or mouse drag, mouse wheel, or the scroll bar.
+Sans opens maximized with its window decorations, so the desktop decides the usable size after its title bar and menu bar. It respects the desktop's scale factor. On a desktop it runs in a normal resizable window at any size down to 280x240 points. Every screen keeps its status line at the top and its actions, such as Capture pair and Exit, in a bar at the bottom. Drag the body or use the mouse wheel or scroll bar to reach content below the fold.
+
+During a Scan session, tap a thumbnail to switch cameras. Tap the page to inspect that spot at 100%, drag to pan, and tap **Fit** to see the full crop again. **Both pages** shows the two crops and their native detail samples together. **Session** shows the current attempt, reserved Sequence numbers, page width, pressure and storage directory. The numbers under the thumbnails belong to the displayed pair, which stays visible until the next pair arrives.
+
+When Home is required, **Diagnostics** opens the camera and lift-axis details, **Capture pair** and **Reconnect lift axis**. The first diagnostic capture shows both pages. Later captures keep your selected view, zoom and focus so you can compare the same spot.
 
 Use `cargo run -p sans -- --config /path/to/sans.toml` for an explicit development or deployment profile. The normal path is `$XDG_CONFIG_HOME/sans/sans.toml`, falling back to `~/.config/sans/sans.toml`.
 

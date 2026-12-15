@@ -116,5 +116,6 @@ fn stop_leads_every_action_bar_and_tapping_it_latches_stop() {
 
     // The fixture Machine has no Monospace, so the Stop cannot be confirmed.
     session.wait_for_label("UNCONFIRMED STOP: switch off machine power");
+    assert!(session.in_body("Switch off machine power."));
     assert!(!session.has("Clear Stop"));
 }

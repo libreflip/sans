@@ -833,6 +833,7 @@ fn one_capture_cycle_turns_the_page_saves_both_page_records_and_starts_the_next(
         })
     });
     let view = scanning(&next).unwrap();
+    assert_eq!(view.preview_sequences, Some([2, 3]));
     assert_eq!(
         (view.capture_cycle, view.right_sequence, view.attempt),
         (2, 3, 1)

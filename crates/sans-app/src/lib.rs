@@ -16,15 +16,15 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use sans_camera::CapturePair;
 use sans_core::{
-    ControllerHandle, ControllerIntent, ControllerSnapshot, MachineScreen, ScanReadiness,
-    SetupState, StartupError,
+    ControllerClosed, ControllerHandle, ControllerIntent, ControllerSnapshot, MachineScreen,
+    ScanReadiness, SetupState, StartupError,
 };
 use sans_odrive::LinkPhase;
 
 use crate::lift_axis::{reconnect_action, show_lift_axis};
-use crate::preview::{show_capture_preview, sync_preview_textures, PreviewTextures};
-use crate::screen::Header;
-use crate::stop::{show_stop, stop_actions, stop_header};
+use crate::preview::{show_capture_preview, Viewfinder};
+use crate::screen::{Header, Icon, Key};
+use crate::stop::{show_latched, stop_actions};
 
 /// Initial size hint, used only when no window manager honours the maximize request.
 const PORTRAIT_SIZE_HINT: [f32; 2] = [600.0, 1_024.0];
@@ -78,7 +78,13 @@ enum StartupView {
 /// The native Sans application.
 pub struct SansApp {
     startup: StartupView,
-    preview_textures: Option<PreviewTextures>,
+    screens: ScreenState,
+}
+
+#[derive(Default)]
+struct ScreenState {
+    diagnostics: bool,
+    finder: Viewfinder,
     /// Digits typed on the page-width keypad, not yet sent.
     page_width_draft: String,
 }
@@ -99,8 +105,7 @@ impl SansApp {
         };
         Self {
             startup,
-            preview_textures: None,
-            page_width_draft: String::new(),
+            screens: ScreenState::default(),
         }
     }
 }
@@ -116,25 +121,36 @@ impl eframe::App for SansApp {
                 exit_requested_at,
             } => {
                 while let Ok(snapshot) = handle.try_snapshot() {
+                    // Even a transition between frames ends the current Setup visit.
+                    if snapshot.stop.is_some()
+                        || snapshot.scan_readiness != ScanReadiness::Enabled
+                        || !matches!(
+                            snapshot.screen,
+                            MachineScreen::Setup(SetupState::Ready { .. })
+                        )
+                    {
+                        self.screens.diagnostics = false;
+                    }
+                    if !matches!(snapshot.screen, MachineScreen::PageWidth(_)) {
+                        self.screens.page_width_draft.clear();
+                    }
                     *latest = Some(Box::new(snapshot));
                 }
                 let latest_pair = latest.as_deref().and_then(latest_complete_pair);
-                sync_preview_textures(&context, &mut self.preview_textures, latest_pair.cloned());
-                // A draft lives only while its entry screen is shown.
-                if !latest
-                    .as_deref()
-                    .is_some_and(|snapshot| matches!(snapshot.screen, MachineScreen::PageWidth(_)))
-                {
-                    self.page_width_draft.clear();
-                }
+                let scanning = matches!(
+                    latest.as_deref().map(|s| &s.screen),
+                    Some(MachineScreen::Scanning(_))
+                );
+                self.screens
+                    .finder
+                    .sync(&context, latest_pair.cloned(), scanning);
                 show_controller(
                     ui,
                     &context,
                     handle,
                     latest.as_deref(),
                     exit_requested_at,
-                    self.preview_textures.as_ref(),
-                    &mut self.page_width_draft,
+                    &mut self.screens,
                 );
             }
         }
@@ -157,9 +173,10 @@ fn latest_complete_pair(snapshot: &ControllerSnapshot) -> Option<&Arc<CapturePai
 fn show_fatal(ui: &mut egui::Ui, context: &egui::Context, message: &str) {
     screen::show(
         ui,
-        Header::new("Fatal startup error", egui::Color32::LIGHT_RED),
+        Header::alert("Fatal startup error"),
+        1,
         |ui| {
-            if screen::action_button(ui, "Close Sans").clicked() {
+            if screen::button(ui, "Close Sans", Some(Icon::Exit), Key::Normal).clicked() {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         },
@@ -175,9 +192,13 @@ fn show_controller(
     handle: &ControllerHandle,
     snapshot: Option<&ControllerSnapshot>,
     exit_requested_at: &mut Option<Instant>,
-    textures: Option<&PreviewTextures>,
-    page_width_draft: &mut String,
+    screens: &mut ScreenState,
 ) {
+    let ScreenState {
+        diagnostics,
+        finder,
+        page_width_draft,
+    } = screens;
     let screen = snapshot.map(|snapshot| &snapshot.screen);
     let home_allowed =
         snapshot.is_some_and(|snapshot| snapshot.scan_readiness == ScanReadiness::Enabled);
@@ -204,154 +225,141 @@ fn show_controller(
     } else if lift_axis.is_some() {
         context.request_repaint_after(Duration::from_millis(250));
     }
-    // Shown on the Setup screens only: the four preview views must fit and
-    // scroll as they are.
-    let show_lift = |ui: &mut egui::Ui| {
-        if let Some(snapshot) = snapshot {
-            ui.add_space(12.0);
-            show_lift_axis(ui, &snapshot.lift_axis, &snapshot.scan_readiness);
+    let exit = |ui: &mut egui::Ui| show_exit_action(ui, context, handle, exit_requested_at);
+    let result = if let Some(stop) = snapshot.and_then(|snapshot| snapshot.stop.as_ref()) {
+        show_latched(
+            ui,
+            handle,
+            stop,
+            matches!(screen, Some(MachineScreen::Setup(_))),
+            exit,
+        )
+    } else {
+        match screen {
+            None | Some(MachineScreen::Exited) => {
+                let mut result = Ok(());
+                screen::show(
+                    ui,
+                    Header::new("Checking cameras", Icon::Scan),
+                    1,
+                    |ui| result = stop_actions(ui, handle, |_| Ok(()), exit),
+                    |ui, _| {
+                        ui.spinner();
+                    },
+                );
+                result
+            }
+            Some(MachineScreen::Setup(setup)) => {
+                show_setup(ui, handle, snapshot.unwrap(), setup, diagnostics, exit)
+            }
+            Some(MachineScreen::CapturePreview(preview)) => {
+                show_capture_preview(ui, handle, preview, finder, home_allowed, exit)
+            }
+            Some(MachineScreen::Homing) => workflow::show_homing(ui, handle),
+            Some(MachineScreen::Idle) => workflow::show_idle(ui, handle, exit),
+            Some(MachineScreen::PageWidth(entry)) => {
+                workflow::show_page_width(ui, handle, entry, page_width_draft, exit)
+            }
+            Some(MachineScreen::Ready {
+                page_width_mm,
+                notice,
+            }) => workflow::show_ready(ui, handle, *page_width_mm, notice.as_deref(), exit),
+            Some(MachineScreen::Scanning(view)) => {
+                let pressure = snapshot.and_then(|snapshot| snapshot.pressure_mbar);
+                workflow::show_scanning(ui, handle, view, pressure, finder, exit)
+            }
         }
     };
-    let stop = snapshot.and_then(|snapshot| snapshot.stop.as_ref());
-    let header = |status, colour| stop_header(stop).unwrap_or_else(|| Header::new(status, colour));
-    let mut closed = false;
-    let mut exit = |ui: &mut egui::Ui| show_exit_action(ui, context, handle, exit_requested_at);
+    if result.is_err() {
+        context.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
 
-    match screen {
-        None | Some(MachineScreen::Exited) => {
-            screen::show(
-                ui,
-                stop_header(stop).unwrap_or_else(|| {
-                    Header::new("Checking Camera readiness...", egui::Color32::GRAY).busy()
-                }),
-                |ui| closed = stop_actions(ui, handle, stop, exit).is_err(),
-                |ui, _| show_stop(ui, stop),
-            );
-            if closed {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        Some(MachineScreen::Setup(SetupState::Blocked { reasons })) => {
-            screen::show(
-                ui,
-                header("Setup blocked", egui::Color32::YELLOW),
-                |ui| {
-                    let mut reconnect = Ok(());
-                    closed = stop_actions(ui, handle, stop, |ui| {
-                        reconnect = reconnect_action(ui, handle);
-                    })
-                    .and(reconnect)
-                    .is_err();
-                    if home_allowed {
-                        closed |= workflow::home_action(ui, handle).is_err();
+fn show_setup(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+    snapshot: &ControllerSnapshot,
+    setup: &SetupState,
+    diagnostics: &mut bool,
+    exit: impl FnOnce(&mut egui::Ui),
+) -> Result<(), ControllerClosed> {
+    let home = snapshot.scan_readiness == ScanReadiness::Enabled;
+    let ready = matches!(setup, SetupState::Ready { .. });
+    let consent = home && ready && !*diagnostics;
+    let header = if !ready {
+        Header::warning("Setup blocked")
+    } else if consent {
+        Header::new("Home required", Icon::Home)
+    } else if home {
+        Header::new("Diagnostics", Icon::Info)
+    } else {
+        Header::new("Machine ready", Icon::Check)
+    };
+    let mut result = Ok(());
+    screen::show(
+        ui,
+        header,
+        if ready || home { 2 } else { 1 },
+        |ui| {
+            if consent {
+                if screen::button(ui, "Diagnostics", Some(Icon::Info), Key::Normal).clicked() {
+                    *diagnostics = true;
+                }
+            } else if home && ready {
+                result = ui.columns_const(|[left, right]| {
+                    if screen::button(left, "Back", Some(Icon::Back), Key::Normal).clicked() {
+                        *diagnostics = false;
                     }
-                    exit(ui);
-                },
-                |ui, _| {
-                    show_stop(ui, stop);
-                    if home_allowed {
-                        workflow::show_home_consent(ui);
+                    reconnect_action(right, handle)
+                });
+            } else if ready || home {
+                result = reconnect_action(ui, handle);
+            }
+            result = result.and(stop_actions(
+                ui,
+                handle,
+                |ui| {
+                    if consent || (home && !ready) {
+                        workflow::home_action(ui, handle)
+                    } else if ready {
+                        workflow::primary(
+                            ui,
+                            handle,
+                            "Capture pair",
+                            None,
+                            ControllerIntent::CapturePair,
+                        )
                     } else {
-                        ui.label(
-                            "Scanning is disabled. Non-actuating diagnostics remain available.",
-                        );
+                        reconnect_action(ui, handle)
                     }
-                    ui.add_space(12.0);
-                    for reason in reasons {
-                        ui.label(format!("• {}", reason.summary));
-                    }
-                    show_lift(ui);
                 },
-            );
-            if closed {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
+                exit,
+            ));
+        },
+        |ui, height| {
+            if consent {
+                workflow::show_home_consent(ui, height);
+                return;
             }
-        }
-        Some(MachineScreen::Setup(SetupState::Ready { diagnostics })) => {
-            screen::show(
-                ui,
-                if home_allowed {
-                    header("Home required", egui::Color32::LIGHT_GREEN)
-                } else {
-                    header("Machine ready", egui::Color32::LIGHT_GREEN)
-                },
-                |ui| {
-                    let mut capture = Ok(());
-                    closed = stop_actions(ui, handle, stop, |ui| {
-                        if screen::action_button(ui, "Capture pair").clicked() {
-                            capture = handle.send(ControllerIntent::CapturePair);
-                            context.request_repaint_after(Duration::from_millis(16));
-                        }
-                    })
-                    .and(capture)
-                    .is_err();
-                    if home_allowed {
-                        closed |= workflow::home_action(ui, handle).is_err();
+            match setup {
+                SetupState::Blocked { reasons } => {
+                    for reason in reasons {
+                        ui.label(&reason.summary);
                     }
-                    closed |= reconnect_action(ui, handle).is_err();
-                    exit(ui);
-                },
-                |ui, _| {
-                    show_stop(ui, stop);
-                    if home_allowed {
-                        workflow::show_home_consent(ui);
+                    if home {
+                        workflow::show_home_consent(ui, 0.0);
                     }
+                }
+                SetupState::Ready { diagnostics } => {
                     for diagnostic in diagnostics {
                         ui.label(format!("{}: {}", diagnostic.component, diagnostic.summary));
                     }
-                    show_lift(ui);
-                },
-            );
-            if closed {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        Some(MachineScreen::CapturePreview(preview)) => {
-            let mut home = Ok(());
-            // The controller refuses Home until a diagnostic capture finishes.
-            let capturing = preview.status == sans_core::CaptureStatus::Capturing;
-            let more = |ui: &mut egui::Ui| {
-                if home_allowed && !capturing {
-                    home = workflow::home_action(ui, handle);
                 }
-                exit(ui);
-            };
-            let shown = show_capture_preview(ui, context, handle, preview, stop, textures, more);
-            if shown.and(home).is_err() {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-        }
-        Some(MachineScreen::Homing) => {
-            if workflow::show_homing(ui, handle, stop).is_err() {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        Some(MachineScreen::Idle) => {
-            if workflow::show_idle(ui, handle, stop, exit).is_err() {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        Some(MachineScreen::PageWidth(entry)) => {
-            if workflow::show_page_width(ui, handle, stop, entry, page_width_draft, exit).is_err() {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        Some(MachineScreen::Ready {
-            page_width_mm,
-            notice,
-        }) => {
-            let notice = notice.as_deref();
-            if workflow::show_ready(ui, handle, stop, *page_width_mm, notice, exit).is_err() {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        Some(MachineScreen::Scanning(view)) => {
-            let pressure = snapshot.and_then(|snapshot| snapshot.pressure_mbar);
-            if workflow::show_scanning(ui, handle, stop, view, pressure, textures, exit).is_err() {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-    }
+            show_lift_axis(ui, &snapshot.lift_axis, &snapshot.scan_readiness);
+        },
+    );
+    result
 }
 
 fn show_exit_action(
@@ -362,7 +370,7 @@ fn show_exit_action(
 ) {
     if exit_requested_at.is_some() {
         screen::action_indicator(ui, "Exiting Sans...");
-    } else if screen::action_button(ui, "Exit").clicked() {
+    } else if screen::button(ui, "Exit", Some(Icon::Exit), Key::Exit).clicked() {
         if handle.send(ControllerIntent::Exit).is_ok() {
             *exit_requested_at = Some(Instant::now());
             context.request_repaint();

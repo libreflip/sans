@@ -1,17 +1,19 @@
-//! Four-view presentation of the latest complete Capture pair.
+//! Diagnostic comparison and the Scan session share the latest complete pair.
+
+mod finder;
+pub(crate) use finder::Viewfinder;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use eframe::egui;
 use sans_camera::{CapturePair, CapturedFrame, PreviewImage};
 use sans_core::{
     CapturePreview, CaptureStatus, ControllerClosed, ControllerHandle, ControllerIntent,
 };
-use sans_lift::StopStatus;
 
-use crate::screen::{self, Header};
-use crate::stop::{show_stop, stop_actions, stop_header};
+use crate::screen::{self, Header, Icon, Key};
+use crate::stop::stop_actions;
+use crate::workflow;
 
 /// Smallest Full-page height before the body scrolls instead.
 const FULL_PAGE_MIN_HEIGHT: f32 = 240.0;
@@ -22,7 +24,7 @@ const ROW_GAP: f32 = 8.0;
 /// Room for rounding so a composition that fits never overflows by a fraction.
 const LAYOUT_SLACK: f32 = 2.0;
 
-pub(crate) struct PreviewTextures {
+struct PreviewTextures {
     pair: Arc<CapturePair>,
     left_full_page: egui::TextureHandle,
     right_full_page: egui::TextureHandle,
@@ -30,7 +32,7 @@ pub(crate) struct PreviewTextures {
     right_detail: Option<egui::TextureHandle>,
 }
 
-pub(crate) fn sync_preview_textures(
+fn sync_preview_textures(
     context: &egui::Context,
     textures: &mut Option<PreviewTextures>,
     pair: Option<Arc<CapturePair>>,
@@ -93,86 +95,86 @@ fn load_texture(
     context.load_texture(name, color_image, options)
 }
 
-/// Show the Capture preview screen for `preview`.
-///
-/// The action bar holds Stop beside the state's capture action, then `more`
-/// (Home and Exit). A latched Stop replaces the header status and leads the body.
+/// Start diagnostics in comparison mode. Keep the operator's inspection
+/// position when a new pair replaces the previous one.
 pub(crate) fn show_capture_preview(
     ui: &mut egui::Ui,
-    context: &egui::Context,
     handle: &ControllerHandle,
     preview: &CapturePreview,
-    stop: Option<&StopStatus>,
-    textures: Option<&PreviewTextures>,
-    more: impl FnOnce(&mut egui::Ui),
+    finder: &mut Viewfinder,
+    home_allowed: bool,
+    exit: impl FnOnce(&mut egui::Ui),
 ) -> Result<(), ControllerClosed> {
-    let (status, colour) = match &preview.status {
-        CaptureStatus::Ready => ("Cameras ready", egui::Color32::LIGHT_GREEN),
-        CaptureStatus::Capturing => ("Capturing both Camera roles", egui::Color32::LIGHT_BLUE),
-        CaptureStatus::Blocked { .. } => ("Capture blocked", egui::Color32::LIGHT_RED),
+    let mut header = match &preview.status {
+        CaptureStatus::Ready => Header::new("Cameras ready", Icon::Scan),
+        CaptureStatus::Capturing => Header::new("Capturing", Icon::Scan),
+        CaptureStatus::Blocked { .. } => Header::warning("Capture blocked"),
     };
-    let header = stop_header(stop).unwrap_or_else(|| {
-        Header::new(status, colour).warning_tag(
-            preview
-                .preview_warning
-                .as_ref()
-                .map(|_| "100% preview warning"),
-        )
-    });
-    if preview.status == CaptureStatus::Capturing {
-        context.request_repaint_after(Duration::from_millis(16));
+    if preview.preview_warning.is_some() {
+        header.trailing = Some(&warning_tag);
     }
-
+    header.scroll_id = "diagnostic-preview";
+    let offer_home = home_allowed && preview.status != CaptureStatus::Capturing;
     let mut result = Ok(());
     screen::show(
         ui,
         header,
+        if offer_home { 2 } else { 1 },
         |ui| {
-            let mut capture = Ok(());
-            result = stop_actions(ui, handle, stop, |ui| {
-                capture = show_capture_action(ui, context, handle, &preview.status);
-            })
-            .and(capture);
-            more(ui);
+            if offer_home
+                && screen::button(ui, "Home lift axis", Some(Icon::Home), Key::Normal).clicked()
+            {
+                result = workflow::send(ui, handle, ControllerIntent::Home);
+            }
+            result = result.and(stop_actions(
+                ui,
+                handle,
+                |ui| {
+                    let label = match preview.status {
+                        CaptureStatus::Capturing => {
+                            screen::action_indicator(ui, "Capturing...");
+                            return Ok(());
+                        }
+                        CaptureStatus::Ready => "Capture pair",
+                        CaptureStatus::Blocked { .. } => "Retry Capture",
+                    };
+                    workflow::primary(ui, handle, label, None, ControllerIntent::CapturePair)
+                },
+                exit,
+            ));
         },
-        |ui, viewport_height| {
-            show_stop(ui, stop);
-            if let CaptureStatus::Blocked { reason } = &preview.status {
-                ui.colored_label(egui::Color32::LIGHT_RED, reason);
-            }
-            if let Some(warning) = &preview.preview_warning {
-                ui.colored_label(egui::Color32::YELLOW, warning);
-            }
-            match (preview.latest_complete_pair.as_ref(), textures) {
-                (Some(_), Some(textures)) => render_four_views(ui, textures, viewport_height),
-                _ => {
-                    ui.label("No complete Capture pair yet.");
-                }
-            }
+        |ui, height| {
+            warnings(ui, preview);
+            finder.show(ui, height, None);
         },
     );
     result
 }
 
-fn show_capture_action(
-    ui: &mut egui::Ui,
-    context: &egui::Context,
-    handle: &ControllerHandle,
-    status: &CaptureStatus,
-) -> Result<(), ControllerClosed> {
-    let label = match status {
-        CaptureStatus::Capturing => {
-            screen::action_indicator(ui, "Capturing...");
-            return Ok(());
-        }
-        CaptureStatus::Ready => "Capture pair",
-        CaptureStatus::Blocked { .. } => "Retry Capture",
-    };
-    if screen::action_button(ui, label).clicked() {
-        handle.send(ControllerIntent::CapturePair)?;
-        context.request_repaint_after(Duration::from_millis(16));
+pub(crate) fn warning_tag(
+    ui: &egui::Ui,
+    at: egui::Pos2,
+    color: Option<egui::Color32>,
+) -> egui::Rect {
+    let tag = "100% preview warning";
+    let bounds = ui.painter().text(
+        at,
+        egui::Align2::RIGHT_CENTER,
+        tag,
+        egui::FontId::proportional((screen::width(ui) * 0.029).max(11.0)),
+        color.unwrap_or(screen::WARNING),
+    );
+    screen::named(ui, bounds, tag);
+    bounds
+}
+
+pub(crate) fn warnings(ui: &mut egui::Ui, preview: &CapturePreview) {
+    if let CaptureStatus::Blocked { reason } = &preview.status {
+        ui.colored_label(screen::WARNING, reason);
     }
-    Ok(())
+    if let Some(warning) = &preview.preview_warning {
+        ui.colored_label(screen::WARNING, warning);
+    }
 }
 
 /// Lay out both Full-page previews over both 100% previews.
@@ -180,14 +182,17 @@ fn show_capture_action(
 /// The Full-page previews take whatever height the body viewport has left
 /// after the content above them, their labels and captions, and the 100% row,
 /// down to [`FULL_PAGE_MIN_HEIGHT`]. Below that floor the body scrolls instead.
-pub(crate) fn render_four_views(
+fn render_four_views(
     ui: &mut egui::Ui,
     textures: &PreviewTextures,
     viewport_height: f32,
-) {
+) -> Option<(usize, egui::Vec2)> {
+    let mut selected = None;
     let spacing = ui.spacing().item_spacing;
     let column_width = (ui.available_width() - spacing.x) / 2.0;
-    let detail_side = column_width.min(DETAIL_MAX_SIDE);
+    // Reserve a physical pixel for rounding on fractional scale factors.
+    let scale = ui.pixels_per_point();
+    let detail_side = (column_width - 1.0 / scale).floor().min(DETAIL_MAX_SIDE);
     let label_height = ui.text_style_height(&egui::TextStyle::Body);
     let caption_height = ui.text_style_height(&egui::TextStyle::Small);
     let used_above = ui.cursor().top() - ui.min_rect().top();
@@ -201,38 +206,47 @@ pub(crate) fn render_four_views(
     let full_page_area = egui::vec2(column_width, full_page_height);
 
     ui.columns(2, |columns| {
-        render_full_page(
+        if let Some(focus) = render_full_page(
             &mut columns[0],
             "Left",
             &textures.left_full_page,
             &textures.pair.left,
             full_page_area,
-        );
-        render_full_page(
+        ) {
+            selected = Some((0, focus));
+        }
+        if let Some(focus) = render_full_page(
             &mut columns[1],
             "Right",
             &textures.right_full_page,
             &textures.pair.right,
             full_page_area,
-        );
+        ) {
+            selected = Some((1, focus));
+        }
     });
     ui.add_space(ROW_GAP);
     ui.columns(2, |columns| {
-        render_detail(
+        if let Some(focus) = render_detail(
             &mut columns[0],
             "Left",
             textures.left_detail.as_ref(),
             textures.pair.left.native_detail_preview().ok(),
             detail_side,
-        );
-        render_detail(
+        ) {
+            selected = Some((0, focus));
+        }
+        if let Some(focus) = render_detail(
             &mut columns[1],
             "Right",
             textures.right_detail.as_ref(),
             textures.pair.right.native_detail_preview().ok(),
             detail_side,
-        );
+        ) {
+            selected = Some((1, focus));
+        }
     });
+    selected
 }
 
 fn render_full_page(
@@ -241,13 +255,16 @@ fn render_full_page(
     texture: &egui::TextureHandle,
     frame: &CapturedFrame,
     area: egui::Vec2,
-) {
+) -> Option<egui::Vec2> {
     ui.vertical_centered(|ui| {
         ui.label(format!("{role} Full-page"));
         ui.label(egui::RichText::new(crop_caption(frame)).small().weak());
         let image = frame.full_page_preview();
         let layout = full_page_layout(area, image);
-        let (rect, response) = ui.allocate_exact_size(layout.draw_size, egui::Sense::hover());
+        // Keep the row height independent of crop aspect and scroll-bar width.
+        let (id, row) = ui.allocate_space(area);
+        let rect = egui::Rect::from_center_size(row.center(), layout.draw_size);
+        let response = ui.interact(rect, id, egui::Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Image,
@@ -257,7 +274,9 @@ fn render_full_page(
         });
         ui.painter()
             .image(texture.id(), rect, layout.uv, egui::Color32::WHITE);
-    });
+        tapped_focus(&response, rect, layout.uv)
+    })
+    .inner
 }
 
 /// Say whether the Full-page preview is the whole post-rotation frame or a commissioned crop.
@@ -279,11 +298,15 @@ fn render_detail(
     texture: Option<&egui::TextureHandle>,
     image: Option<&PreviewImage>,
     side: f32,
-) {
+) -> Option<egui::Vec2> {
     ui.vertical_centered(|ui| {
         ui.label(format!("{role} 100%"));
-        let (tile, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-        ui.painter().rect_filled(tile, 0.0, egui::Color32::BLACK);
+        let (tile, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+        ui.painter().rect_filled(
+            tile.expand(1.0 / ui.pixels_per_point()),
+            0.0,
+            egui::Color32::BLACK,
+        );
         match (texture, image) {
             (Some(texture), Some(image)) => {
                 response.widget_info(|| {
@@ -299,6 +322,7 @@ fn render_detail(
                     snap_to_physical_pixels(tile.center(), layout.draw_size, pixels_per_point);
                 ui.painter()
                     .image(texture.id(), rect, layout.uv, egui::Color32::WHITE);
+                tapped_focus(&response, rect, layout.uv)
             }
             _ => {
                 response.widget_info(|| {
@@ -313,11 +337,23 @@ fn render_detail(
                     egui::Align2::CENTER_CENTER,
                     "100% preview\nunavailable",
                     egui::FontId::proportional(18.0),
-                    egui::Color32::YELLOW,
+                    screen::WARNING,
                 );
+                response.clicked().then(|| egui::Vec2::splat(0.5))
             }
         }
-    });
+    })
+    .inner
+}
+
+/// Both the full crop and a native detail tile map back to crop coordinates.
+fn tapped_focus(response: &egui::Response, rect: egui::Rect, uv: egui::Rect) -> Option<egui::Vec2> {
+    response.clicked().then(|| {
+        let pos = response.interact_pointer_pos().unwrap_or(rect.center());
+        egui::emath::RectTransform::from_to(rect, uv)
+            .transform_pos_clamped(pos)
+            .to_vec2()
+    })
 }
 
 /// Centre `size` on `center`, then move its origin to the nearest physical pixel.

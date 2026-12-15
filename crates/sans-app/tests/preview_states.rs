@@ -8,7 +8,7 @@ mod support;
 
 use support::cameras::Step;
 use support::fixtures::{portrait_full_frame, portrait_without_left_detail};
-use support::session::{Session, MATRIX_AND_MINIMUM, MINIMUM, T1};
+use support::session::{Session, MATRIX_AND_MINIMUM, MINIMUM};
 
 /// Assert `actions` stay put, nothing overflows sideways, and the node whose
 /// label contains `last` can be scrolled until its bottom is in the body.
@@ -76,6 +76,22 @@ fn ready_state_with_a_pair_is_usable() {
             "Right 100% preview",
         );
     }
+}
+
+#[test]
+fn another_diagnostic_capture_keeps_the_selected_camera_and_zoom() {
+    let (mut session, release) = Session::with_held_next_capture(support::session::T1);
+    session.tap_label("Single page");
+    session.tap_label("Right");
+    session.tap_label("100%");
+    assert!(session.in_body("Right 100% preview"));
+
+    session.tap_label("Capture pair");
+    session.wait_for_label("Capturing...");
+    release.open();
+    session.wait_for_label("Cameras ready");
+    assert!(session.in_body("Right 100% preview"));
+    assert!(session.has("Both pages"));
 }
 
 #[test]
@@ -213,16 +229,13 @@ fn fatal_screen_scrolls_a_long_message_with_close_sans_fixed() {
 
 #[test]
 fn the_status_reads_in_full_beside_a_warning_tag_at_the_minimum_window() {
-    let status_width = |viewport| {
-        let session = Session::with_pair(portrait_without_left_detail(), viewport);
-        assert!(session.has("100% preview warning"));
-        session.rect("Cameras ready").width()
-    };
-
-    let (full, minimum) = (status_width(T1), status_width(MINIMUM));
-
-    assert_eq!(
-        minimum, full,
-        "the status is truncated at the minimum window"
-    );
+    for viewport in MATRIX_AND_MINIMUM {
+        let baseline = Session::with_pair(portrait_full_frame(), viewport);
+        let warning = Session::with_pair(portrait_without_left_detail(), viewport);
+        let status = warning.rect("Cameras ready");
+        let tag = warning.rect("100% preview warning");
+        assert_eq!(status.width(), baseline.rect("Cameras ready").width());
+        assert!(status.right() < tag.left());
+        assert!(warning.contains(warning.window(), tag));
+    }
 }

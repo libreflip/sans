@@ -1,7 +1,6 @@
 //! The action-bar contract later screens rely on.
 //!
-//! The scan screen and its Stop action do not exist yet, so a stand-in Stop
-//! sits in the action bar above a body several viewports tall.
+//! A stand-in Stop counts taps while a body several viewports tall scrolls.
 //!
 //! Stop is tapped after wheel scrolls and while the body coasts after a
 //! fling. During an active drag the test only checks that Stop does not move.
@@ -42,7 +41,8 @@ fn stand_in_screen(size: [f32; 2], pixels_per_point: f32) -> Harness<'static, St
             move |ui, state: &mut StandIn| {
                 show(
                     ui,
-                    Header::new("Scanning", egui::Color32::LIGHT_GREEN),
+                    Header::new("Scanning", super::Icon::Scan),
+                    2,
                     |ui| {
                         if action_button(ui, "Stop").clicked() {
                             state.stops += 1;

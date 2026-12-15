@@ -1,89 +1,120 @@
 //! The Stop action, Clear Stop, and how a latched Stop is shown.
 //!
-//! Stop is the first action on every controller screen. It shares the
-//! first row with the screen's leading action, so the bar keeps its height.
-//! Clear Stop appears only for a Confirmed Stop. An Unconfirmed Stop asks
-//! for manual power intervention and another Stop instead.
-
-use std::time::Duration;
+//! Stop stays at the bottom left even when the controls above it change.
+//! A latch replaces the workflow until the controller clears it.
 
 use eframe::egui;
 use sans_core::{ControllerClosed, ControllerHandle, ControllerIntent};
 use sans_lift::{StopCause, StopStatus, StopVerdict};
 
-use crate::screen::{self, Header};
+use crate::screen::{self, Header, Icon, Key};
+use crate::workflow::send;
 
-/// Stop with `beside` to its right, then Clear Stop below them when the
-/// latched Stop is confirmed.
+/// The fixed row shared by every controller screen.
 pub(crate) fn stop_actions(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
-    stop: Option<&StopStatus>,
-    beside: impl FnOnce(&mut egui::Ui),
+    beside: impl FnOnce(&mut egui::Ui) -> Result<(), ControllerClosed>,
+    exit: impl FnOnce(&mut egui::Ui),
 ) -> Result<(), ControllerClosed> {
-    let mut pressed = false;
-    ui.columns(2, |columns| {
-        let label = egui::RichText::new("Stop")
-            .strong()
-            .color(egui::Color32::WHITE);
-        let button = egui::Button::new(label).fill(egui::Color32::from_rgb(170, 20, 20));
-        pressed = screen::action(&mut columns[0], button).clicked();
-        beside(&mut columns[1]);
-    });
-    if pressed {
-        handle.send(ControllerIntent::Stop)?;
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    let width = ui.available_width();
+    let height = screen::action_height(ui);
+    let gap = ui.spacing().item_spacing.x;
+    let stop = (width * 0.36).round();
+    let end = (width * 0.20).round().max(56.0);
+    let middle = width - stop - end - 2.0 * gap;
+    let (_, row) = ui.allocate_space(egui::vec2(width, height));
+    let mut slot = |x, w| {
+        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+            row.min + egui::vec2(x, 0.0),
+            egui::vec2(w, height),
+        )))
+    };
+    let mut left = slot(0.0, stop);
+    if screen::button(&mut left, "Stop", Some(Icon::Stop), Key::Stop).clicked() {
+        send(&left, handle, ControllerIntent::Stop)?;
     }
-    let confirmed = stop.is_some_and(|stop| stop.verdict == StopVerdict::Confirmed);
-    if confirmed && screen::action_button(ui, "Clear Stop").clicked() {
-        handle.send(ControllerIntent::ClearStop)?;
-    }
-    Ok(())
+    let result = beside(&mut slot(stop + gap, middle));
+    exit(&mut slot(width - end, end));
+    result
 }
 
-/// The header for a latched Stop, which replaces the screen's own status.
-pub(crate) fn stop_header(stop: Option<&StopStatus>) -> Option<Header<'static>> {
-    let header = match stop?.verdict {
-        StopVerdict::Confirming => Header::new("Stopping...", egui::Color32::LIGHT_RED).busy(),
-        StopVerdict::Confirmed => Header::new("Stop confirmed", egui::Color32::YELLOW),
-        StopVerdict::Unconfirmed { .. } => Header::new(
-            "UNCONFIRMED STOP: switch off machine power",
-            egui::Color32::LIGHT_RED,
+pub(crate) fn show_latched(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+    stop: &StopStatus,
+    reconnect: bool,
+    exit: impl FnOnce(&mut egui::Ui),
+) -> Result<(), ControllerClosed> {
+    let (header, headline) = match stop.verdict {
+        StopVerdict::Confirming => (Header::warning("Stopping..."), "Checking Stop"),
+        StopVerdict::Confirmed => (Header::warning("Stop confirmed"), "Motion stopped."),
+        StopVerdict::Unconfirmed { .. } => (
+            Header::alert("UNCONFIRMED STOP: switch off machine power"),
+            "Switch off machine power.",
         ),
     };
-    Some(header)
-}
-
-/// Cause and detail of a latched Stop, at the top of a screen body.
-pub(crate) fn show_stop(ui: &mut egui::Ui, stop: Option<&StopStatus>) {
-    let Some(stop) = stop else {
-        return;
-    };
-    ui.colored_label(
-        egui::Color32::LIGHT_RED,
-        format!("Stop latched: {}", describe(&stop.cause)),
-    );
-    match &stop.verdict {
-        StopVerdict::Confirming => {
-            ui.label("Waiting for stopped motion and ALL OFF.");
-        }
-        StopVerdict::Confirmed => {
-            ui.label(
-                "Motion stopped and ALL OFF processed. Clear Stop to recover; interrupted work will not resume.",
+    let mut result = Ok(());
+    screen::show(
+        ui,
+        header,
+        1,
+        |ui| {
+            result = stop_actions(
+                ui,
+                handle,
+                |ui| {
+                    if stop.verdict == StopVerdict::Confirmed {
+                        if screen::button(ui, "Clear Stop", None, Key::Primary).clicked() {
+                            send(ui, handle, ControllerIntent::ClearStop)?;
+                        }
+                    } else if reconnect && matches!(stop.verdict, StopVerdict::Unconfirmed { .. }) {
+                        return crate::lift_axis::reconnect_action(ui, handle);
+                    }
+                    Ok(())
+                },
+                exit,
             );
-        }
-        StopVerdict::Unconfirmed { reason } => {
-            ui.colored_label(egui::Color32::LIGHT_RED, reason);
-            ui.label("Switch off machine power and check the machine, then press Stop again.");
-        }
-    }
-    if let Some(notice) = &stop.notice {
-        ui.colored_label(
-            egui::Color32::YELLOW,
-            format!("Clear Stop failed: {notice}"),
-        );
-    }
-    ui.add_space(12.0);
+        },
+        |ui, height| {
+            if height > 360.0 {
+                let side = screen::width(ui) * 0.22;
+                let (area, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), side),
+                    egui::Sense::hover(),
+                );
+                Icon::Stop.paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(area.center(), egui::Vec2::splat(side)),
+                    if matches!(stop.verdict, StopVerdict::Unconfirmed { .. }) {
+                        egui::Color32::LIGHT_RED
+                    } else {
+                        screen::WARNING
+                    },
+                );
+            }
+            screen::headline(ui, headline);
+            match &stop.verdict {
+                StopVerdict::Confirming => {
+                    screen::instruction(ui, "Waiting for stopped motion and ALL OFF.")
+                }
+                StopVerdict::Confirmed => screen::instruction(
+                    ui,
+                    "ALL OFF processed. Clear Stop to recover. Interrupted work will not resume.",
+                ),
+                StopVerdict::Unconfirmed { reason } => {
+                    screen::instruction(ui, "Check the machine, then press Stop again.");
+                    ui.colored_label(egui::Color32::LIGHT_RED, reason);
+                }
+            }
+            ui.separator();
+            ui.label(format!("Stop latched: {}", describe(&stop.cause)));
+            if let Some(notice) = &stop.notice {
+                ui.colored_label(screen::WARNING, format!("Clear Stop failed: {notice}"));
+            }
+        },
+    );
+    result
 }
 
 fn describe(cause: &StopCause) -> String {
