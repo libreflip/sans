@@ -307,6 +307,32 @@ pub(crate) fn show_ready(
     result
 }
 
+fn cycle_count(
+    ui: &egui::Ui,
+    at: egui::Pos2,
+    color: Option<egui::Color32>,
+    cycle: u32,
+) -> egui::Rect {
+    let w = screen::width(ui);
+    let number = ui.painter().text(
+        at,
+        egui::Align2::RIGHT_CENTER,
+        cycle.to_string(),
+        egui::FontId::monospace((w * 0.052).max(17.0)),
+        color.unwrap_or(screen::INK),
+    );
+    let caption = ui.painter().text(
+        number.left_center() - egui::vec2(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        "CYCLE",
+        egui::FontId::proportional((w * 0.027).max(12.0)),
+        color.unwrap_or(screen::DIM),
+    );
+    let bounds = caption.union(number);
+    screen::named(ui, bounds, &format!("Capture cycle {cycle}"));
+    bounds
+}
+
 pub(crate) fn show_scanning(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
@@ -320,8 +346,12 @@ pub(crate) fn show_scanning(
         CaptureStatus::Ready => Header::new("Scanning", Icon::Scan),
         CaptureStatus::Blocked { .. } => Header::warning("Scan blocked"),
     };
-    header.warning = view.capture.preview_warning.is_some();
-    header.cycle = Some(view.capture_cycle);
+    let cycle = |ui: &egui::Ui, at, color| cycle_count(ui, at, color, view.capture_cycle);
+    header.trailing = if view.capture.preview_warning.is_some() {
+        Some(&preview::warning_tag)
+    } else {
+        Some(&cycle)
+    };
     let session = finder.session;
     if session {
         header.scroll_id = "session-details";

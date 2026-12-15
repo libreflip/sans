@@ -79,6 +79,22 @@ fn ready_state_with_a_pair_is_usable() {
 }
 
 #[test]
+fn another_diagnostic_capture_keeps_the_selected_camera_and_zoom() {
+    let (mut session, release) = Session::with_held_next_capture(support::session::T1);
+    session.tap_label("Single page");
+    session.tap_label("Right");
+    session.tap_label("100%");
+    assert!(session.in_body("Right 100% preview"));
+
+    session.tap_label("Capture pair");
+    session.wait_for_label("Capturing...");
+    release.open();
+    session.wait_for_label("Cameras ready");
+    assert!(session.in_body("Right 100% preview"));
+    assert!(session.has("Both pages"));
+}
+
+#[test]
 fn a_held_capture_finishes_when_the_test_lets_go_of_it() {
     let (mut session, release) = Session::with_held_next_capture(MINIMUM);
     session.tap_label("Capture pair");

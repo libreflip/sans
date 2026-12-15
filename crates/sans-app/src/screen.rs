@@ -27,13 +27,16 @@ pub(crate) fn action_height(ui: &egui::Ui) -> f32 {
     (width(ui) * 0.12).max(56.0)
 }
 
+/// Paint from the right edge inward and return the occupied bounds.
+/// Colored headers supply a foreground override for contrast.
+type Trailing<'a> = dyn Fn(&egui::Ui, egui::Pos2, Option<Color32>) -> egui::Rect + 'a;
+
 pub(crate) struct Header<'a> {
     status: &'a str,
     icon: Icon,
     fill: Color32,
-    pub(crate) warning: bool,
     pub(crate) scroll_id: &'a str,
-    pub(crate) cycle: Option<u32>,
+    pub(crate) trailing: Option<&'a Trailing<'a>>,
 }
 
 impl<'a> Header<'a> {
@@ -42,9 +45,8 @@ impl<'a> Header<'a> {
             status,
             icon,
             fill: BASE,
-            warning: false,
             scroll_id: status,
-            cycle: None,
+            trailing: None,
         }
     }
 
@@ -145,38 +147,10 @@ fn show_header(ui: &mut egui::Ui, header: &Header<'_>, pad: f32, height: f32) {
     );
     let mut row = rect.shrink2(egui::vec2(pad, 0.0));
     let painter = ui.painter();
-    if header.warning {
-        let tag = "100% preview warning";
-        let bounds = painter.text(
-            row.right_center(),
-            egui::Align2::RIGHT_CENTER,
-            tag,
-            FontId::proportional((w * 0.029).max(11.0)),
-            if header.fill == BASE {
-                WARNING
-            } else {
-                foreground
-            },
-        );
-        named(ui, bounds, tag);
+    if let Some(trailing) = header.trailing {
+        let color = (header.fill != BASE).then_some(foreground);
+        let bounds = trailing(ui, row.right_center(), color);
         row.set_right(bounds.left() - pad);
-    } else if let Some(cycle) = header.cycle {
-        let number = painter.text(
-            row.right_center(),
-            egui::Align2::RIGHT_CENTER,
-            cycle.to_string(),
-            FontId::monospace((w * 0.052).max(17.0)),
-            foreground,
-        );
-        let caption = painter.text(
-            number.left_center() - egui::vec2(8.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
-            "CYCLE",
-            FontId::proportional((w * 0.027).max(12.0)),
-            if header.fill == BASE { DIM } else { foreground },
-        );
-        named(ui, caption.union(number), &format!("Capture cycle {cycle}"));
-        row.set_right(caption.left() - pad);
     }
     let side = (w * 0.058).max(20.0);
     let icon = egui::Rect::from_center_size(
@@ -210,7 +184,7 @@ fn show_header(ui: &mut egui::Ui, header: &Header<'_>, pad: f32, height: f32) {
     named(ui, bounds, header.status);
 }
 
-fn named(ui: &egui::Ui, rect: egui::Rect, label: &str) {
+pub(crate) fn named(ui: &egui::Ui, rect: egui::Rect, label: &str) {
     ui.interact(rect, ui.id().with(label), egui::Sense::hover())
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
 }

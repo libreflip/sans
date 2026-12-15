@@ -10,6 +10,20 @@ use support::fixtures::portrait_full_frame;
 use support::session::{Session, T1};
 
 #[test]
+fn returning_to_setup_after_stop_closes_diagnostics() {
+    let mut session = Session::scanner(portrait_full_frame(), T1);
+    session.tap_label("Diagnostics");
+    assert!(session.has("Capture pair"));
+    session.tap_label("Stop");
+    session.wait_for_label("Stop confirmed");
+    session.tap_label("Clear Stop");
+    session.wait_for_label("Diagnostics");
+    assert!(session.has("Home required"));
+    assert!(session.has("Home lift axis"));
+    assert!(!session.has("Capture pair"));
+}
+
+#[test]
 fn home_new_book_page_width_and_start_reach_the_first_pair() {
     let mut session = Session::scanner(portrait_full_frame(), T1);
 

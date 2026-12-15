@@ -78,6 +78,12 @@ enum StartupView {
 /// The native Sans application.
 pub struct SansApp {
     startup: StartupView,
+    screens: ScreenState,
+}
+
+#[derive(Default)]
+struct ScreenState {
+    diagnostics: bool,
     finder: Viewfinder,
     /// Digits typed on the page-width keypad, not yet sent.
     page_width_draft: String,
@@ -99,8 +105,7 @@ impl SansApp {
         };
         Self {
             startup,
-            finder: Viewfinder::default(),
-            page_width_draft: String::new(),
+            screens: ScreenState::default(),
         }
     }
 }
@@ -116,6 +121,19 @@ impl eframe::App for SansApp {
                 exit_requested_at,
             } => {
                 while let Ok(snapshot) = handle.try_snapshot() {
+                    // Even a transition between frames ends the current Setup visit.
+                    if snapshot.stop.is_some()
+                        || snapshot.scan_readiness != ScanReadiness::Enabled
+                        || !matches!(
+                            snapshot.screen,
+                            MachineScreen::Setup(SetupState::Ready { .. })
+                        )
+                    {
+                        self.screens.diagnostics = false;
+                    }
+                    if !matches!(snapshot.screen, MachineScreen::PageWidth(_)) {
+                        self.screens.page_width_draft.clear();
+                    }
                     *latest = Some(Box::new(snapshot));
                 }
                 let latest_pair = latest.as_deref().and_then(latest_complete_pair);
@@ -123,22 +141,16 @@ impl eframe::App for SansApp {
                     latest.as_deref().map(|s| &s.screen),
                     Some(MachineScreen::Scanning(_))
                 );
-                self.finder.sync(&context, latest_pair.cloned(), scanning);
-                // A draft lives only while its entry screen is shown.
-                if !latest
-                    .as_deref()
-                    .is_some_and(|snapshot| matches!(snapshot.screen, MachineScreen::PageWidth(_)))
-                {
-                    self.page_width_draft.clear();
-                }
+                self.screens
+                    .finder
+                    .sync(&context, latest_pair.cloned(), scanning);
                 show_controller(
                     ui,
                     &context,
                     handle,
                     latest.as_deref(),
                     exit_requested_at,
-                    &mut self.finder,
-                    &mut self.page_width_draft,
+                    &mut self.screens,
                 );
             }
         }
@@ -180,9 +192,13 @@ fn show_controller(
     handle: &ControllerHandle,
     snapshot: Option<&ControllerSnapshot>,
     exit_requested_at: &mut Option<Instant>,
-    finder: &mut Viewfinder,
-    page_width_draft: &mut String,
+    screens: &mut ScreenState,
 ) {
+    let ScreenState {
+        diagnostics,
+        finder,
+        page_width_draft,
+    } = screens;
     let screen = snapshot.map(|snapshot| &snapshot.screen);
     let home_allowed =
         snapshot.is_some_and(|snapshot| snapshot.scan_readiness == ScanReadiness::Enabled);
@@ -234,7 +250,7 @@ fn show_controller(
                 result
             }
             Some(MachineScreen::Setup(setup)) => {
-                show_setup(ui, handle, snapshot.unwrap(), setup, exit)
+                show_setup(ui, handle, snapshot.unwrap(), setup, diagnostics, exit)
             }
             Some(MachineScreen::CapturePreview(preview)) => {
                 show_capture_preview(ui, handle, preview, finder, home_allowed, exit)
@@ -264,13 +280,12 @@ fn show_setup(
     handle: &ControllerHandle,
     snapshot: &ControllerSnapshot,
     setup: &SetupState,
+    diagnostics: &mut bool,
     exit: impl FnOnce(&mut egui::Ui),
 ) -> Result<(), ControllerClosed> {
     let home = snapshot.scan_readiness == ScanReadiness::Enabled;
     let ready = matches!(setup, SetupState::Ready { .. });
-    let details = ui.id().with("setup-diagnostics");
-    let expanded = ui.data(|data| data.get_temp::<bool>(details).unwrap_or_default());
-    let consent = home && ready && !expanded;
+    let consent = home && ready && !*diagnostics;
     let header = if !ready {
         Header::warning("Setup blocked")
     } else if consent {
@@ -288,12 +303,12 @@ fn show_setup(
         |ui| {
             if consent {
                 if screen::button(ui, "Diagnostics", Some(Icon::Info), Key::Normal).clicked() {
-                    ui.data_mut(|data| data.insert_temp(details, true));
+                    *diagnostics = true;
                 }
             } else if home && ready {
                 result = ui.columns_const(|[left, right]| {
                     if screen::button(left, "Back", Some(Icon::Back), Key::Normal).clicked() {
-                        left.data_mut(|data| data.insert_temp(details, false));
+                        *diagnostics = false;
                     }
                     reconnect_action(right, handle)
                 });

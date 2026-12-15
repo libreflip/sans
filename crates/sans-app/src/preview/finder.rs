@@ -44,8 +44,9 @@ impl Viewfinder {
         let gap = ui.spacing().item_spacing.y;
         let viewport = height - screen::action_height(ui) - gap;
         if mode.both && !mode.zoom {
-            if let Some(side) = render_four_views(ui, textures, viewport) {
+            if let Some((side, focus)) = render_four_views(ui, textures, viewport) {
                 mode.side = side;
+                mode.focus = focus;
                 mode.both = false;
                 mode.zoom = true;
             }

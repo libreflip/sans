@@ -111,7 +111,7 @@ fn an_unavailable_detail_preview_leaves_the_other_three_views_intact() {
 }
 
 #[test]
-fn single_page_zoom_samples_the_tapped_corner_and_pans_to_the_opposite_edge() {
+fn zoom_follows_the_tapped_corner_from_single_page_and_both_pages() {
     use support::fixtures::full_frame_pair;
     use support::pixels::rgb;
 
@@ -150,4 +150,11 @@ fn single_page_zoom_samples_the_tapped_corner_and_pans_to_the_opposite_edge() {
     }
     assert!(session.has("Fit"));
     check(&mut session, 800 - size.x as u32, 1100 - size.y as u32);
+
+    session.tap_label("Fit");
+    session.tap_label("Both pages");
+    let page = session.rect("Left Full-page preview");
+    session.tap(page.min + page.size() * 0.16);
+    assert!(session.has("Fit"));
+    check(&mut session, 0, 0);
 }

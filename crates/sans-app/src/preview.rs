@@ -95,8 +95,8 @@ fn load_texture(
     context.load_texture(name, color_image, options)
 }
 
-/// Diagnostic captures open in comparison mode so both crops and both
-/// native samples can be checked together before scanning.
+/// Start diagnostics in comparison mode. Keep the operator's inspection
+/// position when a new pair replaces the previous one.
 pub(crate) fn show_capture_preview(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
@@ -110,7 +110,9 @@ pub(crate) fn show_capture_preview(
         CaptureStatus::Capturing => Header::new("Capturing", Icon::Scan),
         CaptureStatus::Blocked { .. } => Header::warning("Capture blocked"),
     };
-    header.warning = preview.preview_warning.is_some();
+    if preview.preview_warning.is_some() {
+        header.trailing = Some(&warning_tag);
+    }
     header.scroll_id = "diagnostic-preview";
     let offer_home = home_allowed && preview.status != CaptureStatus::Capturing;
     let mut result = Ok(());
@@ -149,6 +151,23 @@ pub(crate) fn show_capture_preview(
     result
 }
 
+pub(crate) fn warning_tag(
+    ui: &egui::Ui,
+    at: egui::Pos2,
+    color: Option<egui::Color32>,
+) -> egui::Rect {
+    let tag = "100% preview warning";
+    let bounds = ui.painter().text(
+        at,
+        egui::Align2::RIGHT_CENTER,
+        tag,
+        egui::FontId::proportional((screen::width(ui) * 0.029).max(11.0)),
+        color.unwrap_or(screen::WARNING),
+    );
+    screen::named(ui, bounds, tag);
+    bounds
+}
+
 pub(crate) fn warnings(ui: &mut egui::Ui, preview: &CapturePreview) {
     if let CaptureStatus::Blocked { reason } = &preview.status {
         ui.colored_label(screen::WARNING, reason);
@@ -167,7 +186,7 @@ fn render_four_views(
     ui: &mut egui::Ui,
     textures: &PreviewTextures,
     viewport_height: f32,
-) -> Option<usize> {
+) -> Option<(usize, egui::Vec2)> {
     let mut selected = None;
     let spacing = ui.spacing().item_spacing;
     let column_width = (ui.available_width() - spacing.x) / 2.0;
@@ -187,44 +206,44 @@ fn render_four_views(
     let full_page_area = egui::vec2(column_width, full_page_height);
 
     ui.columns(2, |columns| {
-        if render_full_page(
+        if let Some(focus) = render_full_page(
             &mut columns[0],
             "Left",
             &textures.left_full_page,
             &textures.pair.left,
             full_page_area,
         ) {
-            selected = Some(0);
+            selected = Some((0, focus));
         }
-        if render_full_page(
+        if let Some(focus) = render_full_page(
             &mut columns[1],
             "Right",
             &textures.right_full_page,
             &textures.pair.right,
             full_page_area,
         ) {
-            selected = Some(1);
+            selected = Some((1, focus));
         }
     });
     ui.add_space(ROW_GAP);
     ui.columns(2, |columns| {
-        if render_detail(
+        if let Some(focus) = render_detail(
             &mut columns[0],
             "Left",
             textures.left_detail.as_ref(),
             textures.pair.left.native_detail_preview().ok(),
             detail_side,
         ) {
-            selected = Some(0);
+            selected = Some((0, focus));
         }
-        if render_detail(
+        if let Some(focus) = render_detail(
             &mut columns[1],
             "Right",
             textures.right_detail.as_ref(),
             textures.pair.right.native_detail_preview().ok(),
             detail_side,
         ) {
-            selected = Some(1);
+            selected = Some((1, focus));
         }
     });
     selected
@@ -236,7 +255,7 @@ fn render_full_page(
     texture: &egui::TextureHandle,
     frame: &CapturedFrame,
     area: egui::Vec2,
-) -> bool {
+) -> Option<egui::Vec2> {
     ui.vertical_centered(|ui| {
         ui.label(format!("{role} Full-page"));
         ui.label(egui::RichText::new(crop_caption(frame)).small().weak());
@@ -255,7 +274,7 @@ fn render_full_page(
         });
         ui.painter()
             .image(texture.id(), rect, layout.uv, egui::Color32::WHITE);
-        response.clicked()
+        tapped_focus(&response, rect, layout.uv)
     })
     .inner
 }
@@ -279,7 +298,7 @@ fn render_detail(
     texture: Option<&egui::TextureHandle>,
     image: Option<&PreviewImage>,
     side: f32,
-) -> bool {
+) -> Option<egui::Vec2> {
     ui.vertical_centered(|ui| {
         ui.label(format!("{role} 100%"));
         let (tile, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
@@ -303,6 +322,7 @@ fn render_detail(
                     snap_to_physical_pixels(tile.center(), layout.draw_size, pixels_per_point);
                 ui.painter()
                     .image(texture.id(), rect, layout.uv, egui::Color32::WHITE);
+                tapped_focus(&response, rect, layout.uv)
             }
             _ => {
                 response.widget_info(|| {
@@ -319,11 +339,21 @@ fn render_detail(
                     egui::FontId::proportional(18.0),
                     screen::WARNING,
                 );
+                response.clicked().then(|| egui::Vec2::splat(0.5))
             }
         }
-        response.clicked()
     })
     .inner
+}
+
+/// Both the full crop and a native detail tile map back to crop coordinates.
+fn tapped_focus(response: &egui::Response, rect: egui::Rect, uv: egui::Rect) -> Option<egui::Vec2> {
+    response.clicked().then(|| {
+        let pos = response.interact_pointer_pos().unwrap_or(rect.center());
+        egui::emath::RectTransform::from_to(rect, uv)
+            .transform_pos_clamped(pos)
+            .to_vec2()
+    })
 }
 
 /// Centre `size` on `center`, then move its origin to the nearest physical pixel.
