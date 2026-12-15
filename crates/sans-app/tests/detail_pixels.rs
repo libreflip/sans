@@ -109,3 +109,45 @@ fn an_unavailable_detail_preview_leaves_the_other_three_views_intact() {
     assert!(session.in_body("Left 100% preview unavailable"));
     assert_detail_one_to_one(&session, &image, &right, CameraRole::Right);
 }
+
+#[test]
+fn single_page_zoom_samples_the_tapped_corner_and_pans_to_the_opposite_edge() {
+    use support::fixtures::full_frame_pair;
+    use support::pixels::rgb;
+
+    let Some(renderer) = renderer("panning at native resolution") else {
+        return;
+    };
+    let (left, right) = full_frame_pair(800, 1100);
+    let mut session = Session::with_pair_rendered((left.clone(), right), T3, Some(renderer));
+    session.wheel(100_000.0);
+    session.tap_label("Single page");
+    let page = session.rect("Left Full-page preview");
+    session.tap(page.min + page.size() * 0.16);
+    let tile = session.rect("Left 100% preview");
+    let pixels = tile * T3.pixels_per_point;
+    let size = pixels.size().floor();
+    let origin = (pixels.center() - size * 0.5).round();
+    let check = |session: &mut Session, x0, y0| {
+        let image = session.render();
+        for y in 0..size.y as u32 {
+            for x in 0..size.x as u32 {
+                assert_eq!(
+                    rgb(&image, origin.x as u32 + x, origin.y as u32 + y),
+                    left.image.crop_pixel(x0 + x, y0 + y),
+                    "detail pixel at ({x}, {y}) from {x0},{y0} of {pixels:?}"
+                );
+            }
+        }
+    };
+    check(&mut session, 0, 0);
+    for _ in 0..2 {
+        session.drag(
+            tile.max - egui::Vec2::splat(8.0),
+            tile.min + egui::Vec2::splat(8.0),
+            true,
+        );
+    }
+    assert!(session.has("Fit"));
+    check(&mut session, 800 - size.x as u32, 1100 - size.y as u32);
+}

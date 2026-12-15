@@ -914,6 +914,7 @@ mod tests {
         );
         assert!(driver.session.canonical.is_none());
         assert!(driver.session.previous.is_some());
+        assert_eq!(driver.session.preview_sequences(), Some([0, 1]));
     }
 
     #[test]

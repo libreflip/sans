@@ -136,6 +136,16 @@ pub(super) struct ScanSession {
 }
 
 impl ScanSession {
+    pub(super) fn preview_sequences(&self) -> Option<[u32; 2]> {
+        let left = if self.canonical.is_some() {
+            self.left_sequence
+        } else {
+            self.previous.as_ref()?;
+            self.left_sequence - 2
+        };
+        Some([left, left + 1])
+    }
+
     pub(super) fn new(directory: PathBuf, page_width_mm: u16, pickup: &PickupProfile) -> Self {
         Self {
             directory,

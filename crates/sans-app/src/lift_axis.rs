@@ -32,7 +32,7 @@ pub(crate) fn show_lift_axis(
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong("Lift axis");
             let (text, colour) = phase_label(status.phase);
             ui.colored_label(colour, text);
@@ -112,7 +112,7 @@ pub(crate) fn show_lift_axis(
             if telemetry.fresh {
                 ui.label(freshness);
             } else {
-                ui.colored_label(egui::Color32::YELLOW, freshness);
+                ui.colored_label(screen::WARNING, freshness);
             }
         }
         match scan_readiness {
@@ -125,9 +125,9 @@ pub(crate) fn show_lift_axis(
 fn phase_label(phase: LinkPhase) -> (&'static str, egui::Color32) {
     match phase {
         LinkPhase::Disconnected => ("disconnected", egui::Color32::LIGHT_RED),
-        LinkPhase::Connecting => ("connecting", egui::Color32::LIGHT_BLUE),
-        LinkPhase::Blocked => ("blocked", egui::Color32::YELLOW),
-        LinkPhase::Verified => ("verified link", egui::Color32::LIGHT_GREEN),
+        LinkPhase::Connecting => ("connecting", screen::BLUE),
+        LinkPhase::Blocked => ("blocked", screen::WARNING),
+        LinkPhase::Verified => ("verified link", screen::BLUE),
         LinkPhase::Faulted => ("link fault", egui::Color32::LIGHT_RED),
     }
 }

@@ -233,7 +233,10 @@ pub struct ScanView {
     pub right_sequence: u32,
     /// The one-based Capture attempt within the Capture cycle.
     pub attempt: u32,
-    /// Capture state and the canonical Capture pair, once acquired.
+    /// Sequence numbers of the displayed pair, which can still be the last
+    /// saved pair while the current Capture cycle waits for its first pair.
+    pub preview_sequences: Option<[u32; 2]>,
+    /// Capture state and the latest complete Capture pair.
     pub capture: CapturePreview,
 }
 
@@ -1373,6 +1376,7 @@ impl Projection {
                 left_sequence: session.left_sequence,
                 right_sequence: session.left_sequence + 1,
                 attempt: session.attempt,
+                preview_sequences: session.preview_sequences(),
                 capture: capture_preview_state(
                     session.capture.clone(),
                     session
