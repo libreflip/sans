@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// The parseable source used for the repository example and first startup.
-pub const MACHINE_PROFILE_TEMPLATE: &str = include_str!("../../sans.example.toml");
+pub const MACHINE_PROFILE_TEMPLATE: &str = include_str!("../../../sans.example.toml");
 
 /// The only Machine-profile schema version this build reads.
 const SCHEMA_VERSION: i64 = 4;

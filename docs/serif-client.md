@@ -55,10 +55,10 @@ The optional `[serif]` table in the Machine profile, as in interface §7.1
 
 | Component | Where | Notes |
 |---|---|---|
-| `serif::client` | `sans-core/src/serif/client.rs` | Blocking HTTPS client: `ureq` with `rustls`, TLS 1.3 only, roots taken **only** from `ca_file`, host name verified, redirects disabled. Typed request/response structs for every interface endpoint. No retries inside. |
-| `serif::ledger` | `sans-core/src/serif/ledger.rs` | Per-job `upload.jsonl` (interface §8.2): append-and-flush only, the same discipline as `scan.jsonl`. Reads tolerate a truncated last line. |
-| `serif::worker` | `sans-core/src/serif/worker.rs` | The background thread. It does the ordering, backoff, reconciliation (`GET jobs/{id}`) and capture-complete. It lowers its own priority at thread start (`setpriority` on its TID to 19, `ioprio_set` to `IOPRIO_CLASS_IDLE`). The policy is a deterministic core (inputs plus explicit time in, requests and wake-ups out), like `odrive::engine`, so it can be tested without a network. |
-| `serif::retention` | `sans-core/src/serif/retention.rs` | The free-space policy (interface §8.5). |
+| `serif::client` | `crates/sans-core/src/serif/client.rs` | Blocking HTTPS client: `ureq` with `rustls`, TLS 1.3 only, roots taken **only** from `ca_file`, host name verified, redirects disabled. Typed request/response structs for every interface endpoint. No retries inside. |
+| `serif::ledger` | `crates/sans-core/src/serif/ledger.rs` | Per-job `upload.jsonl` (interface §8.2): append-and-flush only, the same discipline as `scan.jsonl`. Reads tolerate a truncated last line. |
+| `serif::worker` | `crates/sans-core/src/serif/worker.rs` | The background thread. It does the ordering, backoff, reconciliation (`GET jobs/{id}`) and capture-complete. It lowers its own priority at thread start (`setpriority` on its TID to 19, `ioprio_set` to `IOPRIO_CLASS_IDLE`). The policy is a deterministic core (inputs plus explicit time in, requests and wake-ups out), like `odrive::engine`, so it can be tested without a network. |
+| `serif::retention` | `crates/sans-core/src/serif/retention.rs` | The free-space policy (interface §8.5). |
 | Status | `ControllerSnapshot` | The worker publishes an `UploadStatus` (queue counts, current job progress, last error class) that the controller forwards to the app. The app only renders it. |
 | QR | `sans-app` | `qrcode` crate rendered into an `egui` texture. The URL is `portal_job_url_prefix + job_id`. |
 
