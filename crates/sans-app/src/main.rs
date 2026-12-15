@@ -10,12 +10,12 @@ use sans::{window_request, SansApp, Startup};
 use sans_core::V4lCameraMachineFactory;
 use sans_core::{
     bootstrap, capture_lit_pair, CapturePair, CapturePairError, ControllerMachine, Led,
-    MachineBoard, MachineEvent, MachineFactory, MonospaceClient, MonospaceConnection,
-    MonospaceEventKind, MonospaceFault, OpenedBoard, PreparedMachineProfile, Relay, SetupBlocker,
-    SetupDiagnostic, StartupError, CAPTURE_LIGHT_SETTLE,
+    MachineBoard, MachineEvent, MachineFactory, OpenedBoard, PreparedMachineProfile, Relay,
+    SetupBlocker, SetupDiagnostic, StartupError, CAPTURE_LIGHT_SETTLE,
 };
 #[cfg(not(target_os = "linux"))]
 use sans_core::{CameraCaptureError, CameraRole};
+use sans_monospace::{MonospaceClient, MonospaceConnection, MonospaceEventKind, MonospaceFault};
 
 const MONOSPACE_BOOT_DELAY: Duration = Duration::from_millis(2_500);
 
@@ -40,7 +40,7 @@ fn log_filter(verbose: u8) -> String {
         2 => "debug",
         _ => "trace",
     };
-    format!("warn,sans={level},sans_core={level}")
+    format!("warn,sans={level},sans_core={level},sans_monospace={level}")
 }
 
 /// The stderr logger: the `-v` filter, then `RUST_LOG`'s directives on top.
@@ -319,7 +319,8 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use sans_core::{MachineEvent, MonospaceEventKind, MonospaceFault, SetupBlocker};
+    use sans_core::{MachineEvent, SetupBlocker};
+    use sans_monospace::{MonospaceEventKind, MonospaceFault};
 
     use log::{Level, Log, Record};
 
@@ -327,7 +328,7 @@ mod tests {
 
     #[test]
     fn rust_log_for_one_module_keeps_warnings_from_the_others() {
-        let logger = logger(0, Some("sans_core::hardware=debug")).build();
+        let logger = logger(0, Some("sans_monospace=debug")).build();
         let enabled = |target: &str, level: Level| {
             logger.enabled(
                 &Record::builder()
@@ -338,18 +339,37 @@ mod tests {
                     .clone(),
             )
         };
-        assert!(enabled("sans_core::hardware", Level::Debug));
+        assert!(enabled("sans_monospace", Level::Debug));
         assert!(enabled("sans_core::controller", Level::Warn));
         assert!(enabled("sans", Level::Warn));
         assert!(!enabled("sans_core::controller", Level::Info));
     }
 
     #[test]
+    fn second_verbosity_level_logs_monospace_board_commands() {
+        let logger = logger(2, None).build();
+        let metadata = log::Metadata::builder()
+            .target("sans_monospace")
+            .level(Level::Debug)
+            .build();
+        assert!(logger.enabled(&metadata));
+    }
+
+    #[test]
     fn verbosity_raises_only_the_sans_crates() {
         assert_eq!(log_filter(0), "warn");
-        assert_eq!(log_filter(1), "warn,sans=info,sans_core=info");
-        assert_eq!(log_filter(2), "warn,sans=debug,sans_core=debug");
-        assert_eq!(log_filter(5), "warn,sans=trace,sans_core=trace");
+        assert_eq!(
+            log_filter(1),
+            "warn,sans=info,sans_core=info,sans_monospace=info"
+        );
+        assert_eq!(
+            log_filter(2),
+            "warn,sans=debug,sans_core=debug,sans_monospace=debug"
+        );
+        assert_eq!(
+            log_filter(5),
+            "warn,sans=trace,sans_core=trace,sans_monospace=trace"
+        );
     }
 
     #[test]

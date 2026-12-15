@@ -1,3 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/sans-app", "crates/sans-core"]
+members = [
+    "crates/sans-app",
+    "crates/sans-core",
+    "crates/sans-diag",
+    "crates/sans-monospace",
+]

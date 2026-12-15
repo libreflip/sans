@@ -1,0 +1,18 @@
+[package]
+name = "sans-diag"
+description = "Supervised hardware diagnostics for the Sans machine"
+edition = "2021"
+version = "0.1.0"
+
+[dependencies]
+sans-core = { path = "../sans-core" }
+sans-monospace = { path = "../sans-monospace" }
+
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+ctrlc = { version = "3", features = ["termination"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"
