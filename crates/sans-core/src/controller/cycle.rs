@@ -28,8 +28,10 @@
 //! 5. Both Page records and the attempt record are saved. Only then does the
 //!    next Sequence pair begin, back at step 1.
 //!
-//! From the dwell until Turn blower on, drops below half the Unsealed drop
-//! mean a vacuum fault.
+//! `confirmation_samples` consecutive drops below half the Unsealed drop
+//! mean a vacuum fault: at once from the end of the dwell until Turn blower
+//! on, and as the dwell's verdict if it ends with them. Earlier in the dwell
+//! the vacuum is still spinning up, so they do not count yet.
 //!
 //! A pickup failure cancels any running lift, switches the relays `ALL OFF`,
 //! logs the attempt and blocks the session. A failed dwell, or a Camera
@@ -551,29 +553,35 @@ impl ScanSession {
         let Some(classifier) = self.cycle.classifier.as_mut() else {
             return;
         };
-        match classifier.end_dwell() {
-            (_, Some(sealed)) => {
+        let (result, detail) = match classifier.end_dwell() {
+            DwellEnd::Sealed(sealed) => {
                 let record = &mut self.cycle.record;
                 record.sealed_drop_mbar = Some(sealed);
                 record.seal_lost_threshold_mbar =
                     Some(self.cycle.calibration.seal_lost_threshold_mbar(sealed));
                 self.leg(PageTurnLeg::ToClassificationStart, out);
+                return;
             }
-            (true, None) => self.fail(
+            DwellEnd::NeverSealed => (
                 AttemptResult::NeverSealed,
-                "pickup failed: the page did not seal".into(),
-                Cleanup::LiftAway,
-                ScanBlock::Other,
-                out,
+                "pickup failed: the page did not seal",
             ),
-            (false, None) => self.fail(
+            DwellEnd::VacuumFault => (
+                AttemptResult::VacuumFault,
+                "pickup failed: the vacuum is not working",
+            ),
+            DwellEnd::NoReadings => (
                 AttemptResult::NoVerdict,
-                "no pressure readings during the dwell".into(),
-                Cleanup::LiftAway,
-                ScanBlock::Other,
-                out,
+                "no pressure readings during the dwell",
             ),
-        }
+        };
+        self.fail(
+            result,
+            detail.into(),
+            Cleanup::LiftAway,
+            ScanBlock::Other,
+            out,
+        );
     }
 
     fn classify(&mut self, wall: SystemTime, mbar: f32, out: &mut Vec<Effect>) {
@@ -601,16 +609,11 @@ impl ScanSession {
             Verdict::VacuumFault => (AttemptResult::VacuumFault, "the vacuum is not working"),
             Verdict::SealLost => (AttemptResult::SealLost, "the page lost its seal"),
         };
-        // In the dwell no lift runs, but the Touchdown hold presses the book.
-        let cleanup = if matches!(self.cycle.step, Step::Dwell { .. }) {
-            Cleanup::LiftAway
-        } else {
-            Cleanup::Cancel
-        };
+        // Only acquisition is decided during the dwell; the rest are in the legs.
         self.fail(
             result,
             format!("pickup failed: {detail}"),
-            cleanup,
+            Cleanup::Cancel,
             ScanBlock::Other,
             out,
         );
@@ -726,11 +729,25 @@ pub(super) enum Verdict {
     SealLost,
 }
 
+/// How the dwell ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DwellEnd {
+    /// Acquired, with the attempt's Sealed drop.
+    Sealed(f32),
+    /// Readings arrived, but the page never sealed.
+    NeverSealed,
+    /// The dwell ended with drops still below the Vacuum-working threshold.
+    VacuumFault,
+    /// No reading arrived.
+    NoReadings,
+}
+
 /// Counts consecutive raw Pressure drops against the calibrated thresholds,
 /// with no smoothing. During the dwell, `needed` drops at the Pickup
 /// threshold acquire the page; once [`Classifier::watch_seal`] sets the
 /// Seal-lost threshold, `needed` drops below it lose the seal. `needed`
-/// drops below the Vacuum-working threshold are a vacuum fault throughout.
+/// drops below the Vacuum-working threshold are a vacuum fault after the
+/// dwell, and decide its end; during it the vacuum is still spinning up.
 #[derive(Clone, Debug)]
 pub(super) struct Classifier {
     working_mbar: f32,
@@ -768,7 +785,7 @@ impl Classifier {
     pub(super) fn sample(&mut self, drop_mbar: f32) -> Option<Verdict> {
         let run = |run: u32, counts: bool| if counts { run + 1 } else { 0 };
         self.weak_run = run(self.weak_run, drop_mbar < self.working_mbar);
-        if self.weak_run >= self.needed {
+        if self.weak_run >= self.needed && !self.dwelling {
             return Some(Verdict::VacuumFault);
         }
         if self.dwelling {
@@ -790,16 +807,17 @@ impl Classifier {
         (self.unsealed_run >= self.needed).then_some(Verdict::SealLost)
     }
 
-    /// End the dwell: whether any reading arrived, and the Sealed drop if
-    /// the page was acquired: the mean of the rest of the dwell, or the
-    /// confirming drop if no reading followed it.
-    pub(super) fn end_dwell(&mut self) -> (bool, Option<f32>) {
+    /// End the dwell. An acquired page's Sealed drop is the mean of the rest
+    /// of the dwell, or the confirming drop if no reading followed it.
+    pub(super) fn end_dwell(&mut self) -> DwellEnd {
         self.dwelling = false;
-        let sealed = self.sealed.map(|(confirming, sum, count)| match count {
-            0 => confirming,
-            count => sum / count as f32,
-        });
-        (self.dwell_readings, sealed)
+        match self.sealed {
+            Some((confirming, _, 0)) => DwellEnd::Sealed(confirming),
+            Some((_, sum, count)) => DwellEnd::Sealed(sum / count as f32),
+            None if !self.dwell_readings => DwellEnd::NoReadings,
+            None if self.weak_run >= self.needed => DwellEnd::VacuumFault,
+            None => DwellEnd::NeverSealed,
+        }
     }
 
     /// Watch for a lost seal from now on.
@@ -1012,8 +1030,8 @@ mod tests {
         // The Unsealed drop alone never acquires; the dwell's end decides.
         let mut unsealed = classifier();
         assert_eq!(verdicts(&mut unsealed, &[1.0; 10]), []);
-        assert_eq!(unsealed.end_dwell(), (true, None));
-        assert_eq!(classifier().end_dwell(), (false, None), "no readings");
+        assert_eq!(unsealed.end_dwell(), DwellEnd::NeverSealed);
+        assert_eq!(classifier().end_dwell(), DwellEnd::NoReadings);
     }
 
     #[test]
@@ -1022,34 +1040,43 @@ mod tests {
         // The confirming 1.3 is left out: the rest of the dwell averages 2.0.
         verdicts(&mut classifier, &[0.9, 2.0, 2.0, 1.3, 3.0, 1.0]);
 
-        assert_eq!(classifier.end_dwell(), (true, Some(2.0)));
+        assert_eq!(classifier.end_dwell(), DwellEnd::Sealed(2.0));
         // After the dwell, readings no longer move the Sealed drop or acquire.
         assert_eq!(verdicts(&mut classifier, &[9.0; 3]), []);
         // Acquired on the dwell's last reading: the confirming drop stands in.
         let mut late = self::classifier();
         verdicts(&mut late, &[1.3, 1.3, 1.7]);
-        assert_eq!(late.end_dwell(), (true, Some(1.7)));
+        assert_eq!(late.end_dwell(), DwellEnd::Sealed(1.7));
     }
 
     #[test]
     fn a_vacuum_fault_is_three_drops_below_half_the_unsealed_drop() {
-        assert_eq!(verdicts(&mut classifier(), &[0.5, 0.5, 0.5]), []);
-        assert_eq!(
-            verdicts(&mut classifier(), &[0.49, 0.1, 0.0]),
-            [Verdict::VacuumFault]
-        );
-        // Still after acquisition, during the legs.
+        // The vacuum spins up during the dwell, so weak drops there decide
+        // only how it ends.
+        let mut spinning_up = classifier();
+        assert_eq!(verdicts(&mut spinning_up, &[0.0, 0.1, 0.49, 1.0]), []);
+        assert_eq!(spinning_up.end_dwell(), DwellEnd::NeverSealed);
+        let mut weak = classifier();
+        assert_eq!(verdicts(&mut weak, &[1.0, 0.49, 0.1, 0.0]), []);
+        assert_eq!(weak.end_dwell(), DwellEnd::VacuumFault);
+        // After the dwell each run counts at once, during the legs.
         let mut acquired = classifier();
         verdicts(&mut acquired, &[2.0; 3]);
         acquired.end_dwell();
-        assert_eq!(verdicts(&mut acquired, &[0.4; 3]), [Verdict::VacuumFault]);
+        assert_eq!(verdicts(&mut acquired, &[0.5; 3]), []);
+        assert_eq!(
+            verdicts(&mut acquired, &[0.49, 0.1, 0.0]),
+            [Verdict::VacuumFault]
+        );
     }
 
     #[test]
     fn the_seal_is_lost_below_halfway_between_the_unsealed_and_sealed_drops() {
         let mut classifier = classifier();
         verdicts(&mut classifier, &[2.0; 3]);
-        let sealed = classifier.end_dwell().1.unwrap();
+        let DwellEnd::Sealed(sealed) = classifier.end_dwell() else {
+            panic!("not acquired");
+        };
         // Before the anchor nothing but a vacuum fault counts.
         assert_eq!(verdicts(&mut classifier, &[1.0; 3]), []);
 
@@ -1386,6 +1413,19 @@ mod tests {
     }
 
     #[test]
+    fn the_vacuum_spinning_up_at_the_start_of_the_dwell_is_not_a_fault() {
+        let mut driver = Driver::new();
+        driver.run_to_dwell();
+        driver.take_log();
+        // As logged on the machine: no drop yet, right after VACUUM ON.
+        driver.pressure(0.0, 3);
+        assert!(driver.take_log().is_empty());
+
+        driver.acquire();
+        assert_eq!(driver.take_log(), ["ToClassificationStart NotConfirmedOff"]);
+    }
+
+    #[test]
     fn dwell_failures_switch_all_off_lift_off_the_book_log_and_block() {
         for (drop, samples, result) in [
             (1.0, 5, AttemptResult::NeverSealed),
@@ -1519,7 +1559,7 @@ mod tests {
     fn a_failed_cleanup_stops_but_keeps_the_pickup_outcome() {
         let mut driver = Driver::new();
         driver.run_to_dwell();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let effects = driver
                 .session
                 .on(driver.now, driver.wall, Input::Pressure(BASELINE));
@@ -1527,7 +1567,7 @@ mod tests {
         }
         let effects = driver
             .session
-            .on(driver.now, driver.wall, Input::Pressure(BASELINE));
+            .on(driver.now + DWELL, driver.wall + DWELL, Input::Tick);
         assert_eq!(
             effects.iter().map(describe).collect::<Vec<_>>(),
             ["ALL OFF"]
