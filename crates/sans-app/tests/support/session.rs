@@ -15,13 +15,12 @@ use egui_kittest::wgpu::WgpuTestRenderer;
 use egui_kittest::Harness;
 use sans::{SansApp, Startup};
 use sans_core::bootstrap;
+use sans_core::test_support::{with_relaxed_timing, LIFT_AXIS, VALID_PROFILE};
 use tempfile::TempDir;
 
 use super::cameras::{CaptureCalls, FixtureFactory, Gate, GateRelease, Step};
-use super::core_support::{with_relaxed_timing, LIFT_AXIS};
 use super::fixtures::{portrait_full_frame, Fixture};
 
-const VALID_PROFILE: &str = include_str!("../../../sans-core/tests/fixtures/valid-sans.toml");
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
 /// Most frames [`Session::settle`] and the harness's own runs step.
 const SETTLE_LIMIT: usize = 600;

@@ -14,7 +14,9 @@ use image::codecs::jpeg::JpegEncoder;
 #[cfg(target_os = "linux")]
 use image::ExtendedColorType;
 #[cfg(target_os = "linux")]
-use sans_core::{capture_configured_camera, prepare_machine_profile, CameraRole};
+use sans_camera::CameraRole;
+#[cfg(target_os = "linux")]
+use sans_core::{capture_configured_camera, prepare_machine_profile};
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, ValueEnum)]

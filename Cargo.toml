@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sans-app",
+    "crates/sans-camera",
     "crates/sans-core",
     "crates/sans-diag",
     "crates/sans-lift",

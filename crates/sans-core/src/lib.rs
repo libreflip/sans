@@ -7,15 +7,12 @@ mod camera;
 mod config;
 mod controller;
 mod device_values;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 #[cfg(target_os = "linux")]
 pub use crate::camera::{
     capture_configured_camera, CameraDiagnosticError, V4lCameraMachineFactory,
-};
-pub use crate::camera::{
-    capture_lit_pair, CameraCaptureError, CameraPairSetupError, CameraRole, CapturePair,
-    CapturePairError, CapturePairMachine, CapturedFrame, FrameBuildError, FrameCrop,
-    NativeDetailPreviewError, PreviewImage, RoleCamera, CAPTURE_LIGHT_SETTLE,
 };
 pub use crate::config::{
     prepare_machine_profile, resolve_machine_profile_path, BoardProfile, CameraProfiles,
@@ -29,4 +26,4 @@ pub use crate::controller::{
     MachineFactory, MachineScreen, OpenedBoard, PageWidthEntry, Relay, ScanReadiness, ScanView,
     SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary,
 };
-pub use crate::device_values::{lift_settings, link_settings};
+pub use crate::device_values::{camera_settings, lift_settings, link_settings};

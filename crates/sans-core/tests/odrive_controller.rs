@@ -2,24 +2,23 @@
 //!
 //! Fake-backed host behaviour only; no hardware is touched.
 
-mod support;
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use sans_camera::{CameraCaptureError, CameraPair, CameraRole, CapturedFrame, RoleCamera};
+use sans_core::test_support::{
+    recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS, VALID_PROFILE,
+};
 use sans_core::{
-    bootstrap, CameraCaptureError, CameraRole, CapturePairMachine, CapturedFrame, ControllerHandle,
-    ControllerIntent, MachineBoard, MachineEvent, MachineFactory, MachineScreen, OpenedBoard,
-    PreparedMachineProfile, RoleCamera, ScanReadiness, SetupBlocker, SetupDiagnostic, SetupState,
+    bootstrap, ControllerHandle, ControllerIntent, MachineBoard, MachineEvent, MachineFactory,
+    MachineScreen, OpenedBoard, PreparedMachineProfile, ScanReadiness, SetupBlocker,
+    SetupDiagnostic, SetupState,
 };
 use sans_lift::{StopCause, StopVerdict};
 use sans_odrive::fake_fibre::*;
 use sans_odrive::{FibreOpener, LinkPhase};
-use support::{recv_within, with_relaxed_timing, GATE_WAIT, LIFT_AXIS};
-
-const VALID_PROFILE: &str = include_str!("fixtures/valid-sans.toml");
 
 /// A camera that fails every capture, after waiting for its gate.
 struct FailingCamera(CameraRole, Arc<Mutex<()>>);
@@ -60,7 +59,7 @@ struct Factory {
 }
 
 impl MachineFactory for Factory {
-    type Machine = CapturePairMachine;
+    type Machine = CameraPair;
 
     fn open_board(&mut self, _profile: &PreparedMachineProfile) -> Option<OpenedBoard> {
         let board: Box<dyn MachineBoard> = Box::new(self.board.take()?);
@@ -79,7 +78,7 @@ impl MachineFactory for Factory {
         if !self.cameras_ready {
             return Err(vec![SetupBlocker::new("fixture cameras are unplugged")]);
         }
-        CapturePairMachine::new(
+        CameraPair::new(
             Box::new(FailingCamera(CameraRole::Left, self.capture_gate)),
             Box::new(FailingCamera(CameraRole::Right, Arc::default())),
         )

@@ -1,7 +1,7 @@
 //! Assertions over rendered frames: what an operator would see in each view.
 
 use image::RgbaImage;
-use sans_core::CameraRole;
+use sans_camera::CameraRole;
 
 use super::fixtures::{palette, Fixture, Marker, BAND};
 use super::pixels::{find, rgb, PixelBox};
