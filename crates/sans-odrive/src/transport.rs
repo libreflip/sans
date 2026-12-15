@@ -9,7 +9,7 @@ use std::time::Duration;
 /// What the link asks an opener to find.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenRequest {
-    /// USB serial-number string from the Machine profile, as hex text.
+    /// USB serial-number string from the link configuration, as hex text.
     pub usb_serial: String,
 }
 
@@ -24,7 +24,7 @@ pub struct FibreConnection {
 }
 
 /// Opens the one device matching the ODrive vendor and product ID and the
-/// profile's USB serial.
+/// configured USB serial.
 ///
 /// Missing and duplicate matches are errors with an operator-facing reason.
 ///

@@ -7,6 +7,7 @@ version = "0.1.0"
 [dependencies]
 sans-core = { path = "../sans-core" }
 sans-monospace = { path = "../sans-monospace" }
+sans-odrive = { path = "../sans-odrive" }
 
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }

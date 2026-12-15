@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use sans_core::{
-    CapturePair, ControllerHandle, ControllerIntent, ControllerSnapshot, LinkPhase, MachineScreen,
+    CapturePair, ControllerHandle, ControllerIntent, ControllerSnapshot, MachineScreen,
     ScanReadiness, SetupState, StartupError,
 };
+use sans_odrive::LinkPhase;
 
 use crate::lift_axis::{reconnect_action, show_lift_axis};
 use crate::preview::{show_capture_preview, sync_preview_textures, PreviewTextures};

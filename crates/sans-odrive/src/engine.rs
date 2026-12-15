@@ -26,8 +26,7 @@ use super::protocol::{
     DESCRIPTOR_CHUNK_REQUEST_LEN, INPUT_MODE_PASSTHROUGH, INPUT_MODE_TRAP_TRAJ,
     SEQUENCE_FORCED_BIT, SEQUENCE_MASK,
 };
-use crate::config::{odrive_profile_problems, LiftAxisProfile, LiftDirection};
-use crate::MachineProfile;
+use crate::config::LinkConfig;
 
 /// Largest descriptor the engine accepts before blocking the link.
 const MAX_DESCRIPTOR_BYTES: usize = 256 * 1024;
@@ -252,7 +251,9 @@ pub struct TorqueSettings {
 }
 
 impl TorqueSettings {
-    pub(crate) fn check(&self, axis: u8, amps: f32, speed: f32) -> Result<(), String> {
+    /// Check that this board can run a torque Touchdown on `axis` at `amps`
+    /// and `speed` motor turns/s, with an operator-readable reason if not.
+    pub fn check(&self, axis: u8, amps: f32, speed: f32) -> Result<(), String> {
         if self.motor_type != 0
             || !matches!(self.motor_direction, -1 | 1)
             || self.load_encoder_axis != axis
@@ -401,11 +402,39 @@ impl TelemetryValues {
         )
     }
 
-    fn error_words_zero(&self) -> bool {
+    /// True when all four error words are zero.
+    pub fn errors_clear(&self) -> bool {
         self.axis_error == 0
             && self.motor_error == 0
             && self.encoder_error == 0
             && self.controller_error == 0
+    }
+
+    /// True when the error words are clear, allowing the axis
+    /// minimum-endstop bit alone while the endstop reads pressed. Upstream
+    /// re-sets that bit on every check while the enabled minimum endstop is
+    /// pressed outside homing.
+    pub fn errors_clear_allowing_min_endstop(&self) -> bool {
+        let only_endstop =
+            self.axis_error == AXIS_ERROR_MIN_ENDSTOP_PRESSED && self.min_endstop_pressed;
+        (self.axis_error == 0 || only_endstop)
+            && self.motor_error == 0
+            && self.encoder_error == 0
+            && self.controller_error == 0
+    }
+
+    /// True for position control with trapezoidal-trajectory input, the
+    /// modes Move, Arm and Home restore.
+    pub fn in_position_control(&self) -> bool {
+        self.control_mode == CONTROL_MODE_POSITION_CONTROL
+            && self.input_mode == INPUT_MODE_TRAP_TRAJ
+    }
+
+    /// True for torque control with passthrough input, the modes a Touchdown
+    /// press selects.
+    pub fn in_torque_control(&self) -> bool {
+        self.control_mode == CONTROL_MODE_TORQUE_CONTROL
+            && self.input_mode == INPUT_MODE_PASSTHROUGH
     }
 }
 
@@ -415,7 +444,7 @@ fn log_condition_change(previous: Option<&TelemetryValues>, values: &TelemetryVa
     if previous.is_some_and(|previous| previous.condition() == values.condition()) {
         return;
     }
-    let level = if values.error_words_zero() {
+    let level = if values.errors_clear() {
         log::Level::Info
     } else {
         log::Level::Warn
@@ -473,12 +502,13 @@ impl TelemetrySample {
     }
 
     /// The values regardless of age, for presentation beside an explicit
-    /// freshness flag. Not public, so consumers cannot use stale values as evidence.
-    pub(crate) fn display_values(&self) -> &TelemetryValues {
+    /// freshness flag. Never use them as evidence; [`Self::fresh_values`] is
+    /// the evidence accessor.
+    pub fn display_values(&self) -> &TelemetryValues {
         &self.values
     }
 
-    /// The values, or `None` once older than the profile's maximum age.
+    /// The values, or `None` once older than the configured maximum age.
     pub fn fresh_values(&self, now: Instant) -> Option<&TelemetryValues> {
         (self.age(now) <= self.max_age).then_some(&self.values)
     }
@@ -570,77 +600,6 @@ impl Transmit {
                 Ordering::SeqCst,
             )
             .is_ok()
-    }
-}
-
-/// Validated link configuration drawn from the Machine profile.
-#[derive(Clone, Debug)]
-pub struct LinkConfig {
-    usb_serial_text: String,
-    usb_serial: u64,
-    axis: u8,
-    poll_interval: Duration,
-    max_age: Duration,
-    request_deadline: Duration,
-    urgent_deadline: Duration,
-    gate_deadline: Duration,
-    lift_axis: Option<LiftAxisProfile>,
-}
-
-impl LinkConfig {
-    /// Build from a profile, revalidating the ODrive section.
-    pub fn from_profile(profile: &MachineProfile) -> Result<Self, Vec<String>> {
-        let odrive = &profile.odrive;
-        let mut problems = odrive_profile_problems(odrive);
-        if profile.timeouts.device_open_ms == 0 {
-            problems.push("timeouts.device_open_ms must be positive".into());
-        }
-        if !problems.is_empty() {
-            return Err(problems);
-        }
-        let usb_serial = u64::from_str_radix(&odrive.usb_serial, 16)
-            .map_err(|error| vec![format!("odrive.usb_serial is not hex: {error}")])?;
-        Ok(Self {
-            usb_serial_text: odrive.usb_serial.clone(),
-            usb_serial,
-            axis: odrive.axis,
-            poll_interval: Duration::from_millis(odrive.poll_interval_ms),
-            max_age: Duration::from_millis(odrive.telemetry_max_age_ms),
-            request_deadline: Duration::from_millis(odrive.request_deadline_ms),
-            urgent_deadline: Duration::from_millis(odrive.urgent_deadline_ms),
-            gate_deadline: Duration::from_millis(profile.timeouts.device_open_ms),
-            lift_axis: odrive.lift_axis.clone(),
-        })
-    }
-
-    /// The profile's USB serial as hex text, for the opener.
-    pub fn usb_serial(&self) -> &str {
-        &self.usb_serial_text
-    }
-
-    /// Bound on the whole connection gate, including device open.
-    pub fn gate_deadline(&self) -> Duration {
-        self.gate_deadline
-    }
-
-    /// Ordinary request deadline.
-    pub fn request_deadline(&self) -> Duration {
-        self.request_deadline
-    }
-
-    /// Urgent request deadline.
-    pub fn urgent_deadline(&self) -> Duration {
-        self.urgent_deadline
-    }
-
-    fn direction_sign(&self) -> Option<(f32, f32)> {
-        self.lift_axis.as_ref().map(|lift_axis| {
-            let sign = match lift_axis.direction {
-                LiftDirection::Normal => 1.0,
-                LiftDirection::Reversed => -1.0,
-            };
-            (sign, lift_axis.mm_per_turn)
-        })
     }
 }
 
@@ -1117,7 +1076,7 @@ impl LinkEngine {
         let reported = u64::from_str_radix(usb_serial, 16).ok();
         if reported != Some(self.config.usb_serial) {
             let reason = format!(
-                "USB serial {usb_serial} does not match profile odrive.usb_serial {}",
+                "USB serial {usb_serial} does not match the configured USB serial {}",
                 self.config.usb_serial_text
             );
             self.fail_gate(Some(reason));
@@ -1346,7 +1305,7 @@ impl LinkEngine {
     }
 
     /// The latest current-epoch sample, or `None` if there is none or it is
-    /// older than the profile allows. A stale sample latches a link fault.
+    /// older than the configuration allows. A stale sample latches a link fault.
     pub fn fresh_sample(&mut self, now: Instant) -> Option<TelemetrySample> {
         self.clock = Some(now);
         let sample = self.fresh_sample_inner(now);
@@ -1806,18 +1765,16 @@ impl LinkEngine {
             }
             LinkCommand::Home => {
                 let values = self.ready_to_energize(now)?;
-                if values.motor_error != 0
-                    || values.encoder_error != 0
-                    || values.controller_error != 0
-                {
-                    return Err(format!(
-                        "error words are not zero: motor 0x{:x}, encoder 0x{:x}, controller 0x{:x}",
-                        values.motor_error, values.encoder_error, values.controller_error
-                    ));
-                }
-                let only_endstop = values.axis_error == AXIS_ERROR_MIN_ENDSTOP_PRESSED
-                    && values.min_endstop_pressed;
-                if values.axis_error != 0 && !only_endstop {
+                if !values.errors_clear_allowing_min_endstop() {
+                    if values.motor_error != 0
+                        || values.encoder_error != 0
+                        || values.controller_error != 0
+                    {
+                        return Err(format!(
+                            "error words are not zero: motor 0x{:x}, encoder 0x{:x}, controller 0x{:x}",
+                            values.motor_error, values.encoder_error, values.controller_error
+                        ));
+                    }
                     return Err(format!(
                         "axis error 0x{:x} is not zero or only the minimum-endstop bit with the endstop pressed",
                         values.axis_error
@@ -1832,7 +1789,7 @@ impl LinkEngine {
                 ))
             }
             LinkCommand::SetCurrentLimit { amps } => {
-                if self.config.lift_axis.is_none() {
+                if self.config.geometry.is_none() {
                     return Err("the lift axis is uncommissioned".into());
                 }
                 if !(amps.is_finite() && amps > 0.0) {
@@ -1875,8 +1832,7 @@ impl LinkEngine {
                     return Err("Touchdown current exceeds the board current limit".into());
                 }
                 if values.axis_state != AxisState::ClosedLoopControl
-                    || values.control_mode != CONTROL_MODE_POSITION_CONTROL
-                    || values.input_mode != INPUT_MODE_TRAP_TRAJ
+                    || !values.in_position_control()
                 {
                     return Err("Touchdown needs closed-loop position control".into());
                 }
@@ -1887,7 +1843,7 @@ impl LinkEngine {
                     v.abs()
                         > self
                             .config
-                            .lift_axis
+                            .geometry
                             .as_ref()
                             .unwrap()
                             .stationary_velocity_mm_s
@@ -1925,7 +1881,7 @@ impl LinkEngine {
                 return Ok(stages);
             }
             LinkCommand::RestoreLimits { current_limit_a } => {
-                if self.config.lift_axis.is_none() {
+                if self.config.geometry.is_none() {
                     return Err("the lift axis is uncommissioned".into());
                 }
                 let connection = self.connection.as_ref().expect("checked by caller");
@@ -1958,28 +1914,26 @@ impl LinkEngine {
                 return Ok(stages);
             }
             LinkCommand::MoveAbsolute { position_mm } => {
-                let Some(lift_axis) = self.config.lift_axis.clone() else {
+                let Some(geometry) = self.config.geometry.clone() else {
                     return Err("the lift axis is uncommissioned".into());
                 };
                 if !position_mm.is_finite() {
                     return Err(format!("move target {position_mm} mm is not finite"));
                 }
-                if position_mm < lift_axis.travel_minimum_mm
-                    || position_mm > lift_axis.travel_maximum_mm
+                if position_mm < geometry.travel_minimum_mm
+                    || position_mm > geometry.travel_maximum_mm
                 {
                     return Err(format!(
                         "move target {position_mm} mm is outside commissioned travel {} to {} mm",
-                        lift_axis.travel_minimum_mm, lift_axis.travel_maximum_mm
+                        geometry.travel_minimum_mm, geometry.travel_maximum_mm
                     ));
                 }
                 let values = self.ready_to_energize(now)?;
                 require_error_words_zero(&values)?;
                 if values.axis_state != AxisState::ClosedLoopControl
-                    || !((values.control_mode == CONTROL_MODE_POSITION_CONTROL
-                        && values.input_mode == INPUT_MODE_TRAP_TRAJ)
+                    || !(values.in_position_control()
                         || self.torque_restore.is_some()
-                        || (values.control_mode == CONTROL_MODE_TORQUE_CONTROL
-                            && values.input_mode == INPUT_MODE_PASSTHROUGH))
+                        || values.in_torque_control())
                 {
                     return Err(format!(
                         "move needs closed-loop control, control mode {CONTROL_MODE_POSITION_CONTROL} and input mode {INPUT_MODE_TRAP_TRAJ}; observed state {:?}, control mode {}, input mode {}",
@@ -2018,10 +1972,9 @@ impl LinkEngine {
         now: Instant,
     ) -> Result<VecDeque<(RequestSpec, Confirm)>, String> {
         let normalize = self.torque_restore.is_some()
-            || self.fresh_sample_inner(now).is_some_and(|s| {
-                s.values.control_mode != CONTROL_MODE_POSITION_CONTROL
-                    || s.values.input_mode != INPUT_MODE_TRAP_TRAJ
-            });
+            || self
+                .fresh_sample_inner(now)
+                .is_some_and(|s| !s.values.in_position_control());
         let mut stages = VecDeque::new();
         if normalize {
             let values = self.ready_to_energize(now)?;
@@ -2034,7 +1987,7 @@ impl LinkEngine {
                 let position = values
                     .position_mm
                     .ok_or("mode recovery needs a fresh position")?;
-                let axis = self.config.lift_axis.as_ref().unwrap();
+                let axis = self.config.geometry.as_ref().unwrap();
                 if position < axis.travel_minimum_mm || position > axis.travel_maximum_mm {
                     return Err("mode recovery position is outside travel".into());
                 }
@@ -2508,9 +2461,9 @@ impl LinkEngine {
                     connection.polling = true;
                     connection.next_cycle_at = now;
                 }
-                if self.config.lift_axis.is_none() {
+                if self.config.geometry.is_none() {
                     self.fail_gate(Some(
-                        "lift axis is uncommissioned: [odrive.lift_axis] is absent, so positions cannot be converted"
+                        "lift axis is uncommissioned: no axis geometry is configured, so positions cannot be converted"
                             .into(),
                     ));
                     if let Some(connection) = self.connection.as_mut() {
@@ -2594,7 +2547,7 @@ impl LinkEngine {
         match reads.serial_number {
             Some(board_serial) if board_serial == expected => self.set_gate(GateStep::IdleWrite),
             board_serial => self.fail_gate(Some(format!(
-                "board serial_number {} does not match profile odrive.usb_serial {expected_text}",
+                "board serial_number {} does not match the configured USB serial {expected_text}",
                 board_serial.map_or_else(|| "<unread>".into(), |serial| format!("{serial:x}"))
             ))),
         }
@@ -2958,7 +2911,7 @@ fn validate(in_flight: &InFlight, payload: &[u8]) -> Result<Reply, String> {
 }
 
 fn require_error_words_zero(values: &TelemetryValues) -> Result<(), String> {
-    if values.error_words_zero() {
+    if values.errors_clear() {
         Ok(())
     } else {
         Err(format!(

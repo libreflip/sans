@@ -509,9 +509,9 @@ mod tests {
     use super::*;
 
     const RECONSTRUCTED_DESCRIPTOR: &[u8] =
-        include_bytes!("../../tests/fixtures/odrive/descriptor-RECONSTRUCTED-2026-11-10.json");
+        include_bytes!("../fixtures/descriptor-RECONSTRUCTED-2026-11-10.json");
     const CAPTURED_ENDPOINTS: &str =
-        include_str!("../../test-results/odrive-mini-endpoints-2026-11-10.json");
+        include_str!("../fixtures/odrive-mini-endpoints-2026-11-10.json");
 
     #[test]
     fn flattening_the_reconstructed_descriptor_reproduces_the_captured_endpoint_file() {

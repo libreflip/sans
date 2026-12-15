@@ -321,7 +321,7 @@ mod tests {
     }
 
     const RECONSTRUCTED_DESCRIPTOR: &[u8] =
-        include_bytes!("../../tests/fixtures/odrive/descriptor-RECONSTRUCTED-2026-11-10.json");
+        include_bytes!("../fixtures/descriptor-RECONSTRUCTED-2026-11-10.json");
 
     #[test]
     fn crc16_matches_the_protocol_description_examples() {

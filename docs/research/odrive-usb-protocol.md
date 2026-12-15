@@ -78,4 +78,4 @@ The discovered schema has 535 flattened endpoints and descriptor CRC 39744. Cano
 
 The axis reported current state `1`, error `4096` / `0x1000`, encoder ready, velocity and measured current zero, trajectory done, `is_homed=false` and minimum-endstop state true. These are instantaneous observations. No error was cleared, and no motion, calibration, firmware change or configuration write occurred. Exposing an operation does not validate its physical behavior. Native compatibility is now demonstrated for discovery and the selected reads; this does not resolve Touchdown performance or Stop semantics.
 
-Evidence: [identity/status results](../../crates/sans-core/test-results/odrive-mini-identity-2026-11-10.json) and [discovered flattened endpoint schema](../../crates/sans-core/test-results/odrive-mini-endpoints-2026-11-10.json).
+Evidence: [identity/status results](../../crates/sans-core/test-results/odrive-mini-identity-2026-11-10.json) and [discovered flattened endpoint schema](../../crates/sans-odrive/fixtures/odrive-mini-endpoints-2026-11-10.json).
