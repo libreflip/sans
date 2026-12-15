@@ -178,10 +178,14 @@ fn a_blocked_scan_offers_abort_book_which_ends_on_book_aborted() {
     session.tap_label("Set 210 mm");
     session.wait_for_label("Page width: 210 mm");
     session.tap_label("Start");
+    session.wait_for_label("Left Full-page preview");
+    let (stop, details) = (session.rect("Stop"), session.rect("Session"));
 
     // The fixture Monospace streams no pressure, so pickup gets no verdict.
     session.wait_for_label("Scan blocked");
-    assert!(session.has("Stop"));
+    // Recovery adds a row above; the Stop row, Session included, stays put.
+    assert_eq!(session.rect("Stop"), stop);
+    assert_eq!(session.rect("Session"), details);
     assert!(!session.has("Retry Capture"));
     assert!(!session.has("Retry Save"));
     session.tap_label("Abort Book");

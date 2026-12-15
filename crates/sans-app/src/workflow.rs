@@ -336,6 +336,27 @@ fn cycle_count(
     bounds
 }
 
+/// Two buttons sharing one action row, `left` first.
+fn split_row(
+    ui: &mut egui::Ui,
+    left: impl FnOnce(&mut egui::Ui) -> Result<(), ControllerClosed>,
+    right: impl FnOnce(&mut egui::Ui) -> Result<(), ControllerClosed>,
+) -> Result<(), ControllerClosed> {
+    let width = ui.available_width();
+    let height = screen::action_height(ui);
+    let gap = ui.spacing().item_spacing.x;
+    let half = (width - gap) / 2.0;
+    let (_, row) = ui.allocate_space(egui::vec2(width, height));
+    let mut slot = |x| {
+        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+            row.min + egui::vec2(x, 0.0),
+            egui::vec2(half, height),
+        )))
+    };
+    let first = left(&mut slot(0.0));
+    first.and(right(&mut slot(half + gap)))
+}
+
 pub(crate) fn show_scanning(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
@@ -376,16 +397,25 @@ pub(crate) fn show_scanning(
         header,
         if blocked { 2 } else { 1 },
         |ui| {
-            if blocked && screen::button(ui, "Abort Book", None, Key::Normal).clicked() {
-                result = send(ui, handle, ControllerIntent::AbortBook);
+            // Recovery adds a row above; the Stop row stays as it was.
+            if blocked {
+                let abort = |ui: &mut egui::Ui| {
+                    if screen::button(ui, "Abort Book", None, Key::Normal).clicked() {
+                        send(ui, handle, ControllerIntent::AbortBook)?;
+                    }
+                    Ok(())
+                };
+                result = match retry {
+                    Some((label, intent)) => {
+                        split_row(ui, |ui| primary(ui, handle, label, None, intent), abort)
+                    }
+                    None => abort(ui),
+                };
             }
             result = result.and(stop_actions(
                 ui,
                 handle,
                 |ui| {
-                    if let Some((label, intent)) = retry {
-                        return primary(ui, handle, label, None, intent);
-                    }
                     toggle = if session {
                         screen::button(ui, "Back", Some(Icon::Back), Key::Primary)
                     } else {
