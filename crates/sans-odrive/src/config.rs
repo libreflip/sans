@@ -34,6 +34,36 @@ pub struct AxisGeometry {
     pub stationary_velocity_mm_s: f32,
 }
 
+impl AxisGeometry {
+    /// Check the geometry structurally: a positive finite scale, finite
+    /// ordered travel bounds and a positive finite stationary velocity. The
+    /// link and the lift axis both rely on it.
+    pub fn check(&self) -> Result<(), LinkConfigError> {
+        let scale = self.mm_per_turn;
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(LinkConfigError::Scale(scale));
+        }
+        let (minimum_mm, maximum_mm) = (self.travel_minimum_mm, self.travel_maximum_mm);
+        if !(minimum_mm.is_finite() && maximum_mm.is_finite() && minimum_mm < maximum_mm) {
+            return Err(LinkConfigError::Travel {
+                minimum_mm,
+                maximum_mm,
+            });
+        }
+        // Touchdown entry compares speed against it; NaN would let a moving axis pass.
+        let stationary = self.stationary_velocity_mm_s;
+        if !(stationary.is_finite() && stationary > 0.0) {
+            return Err(LinkConfigError::StationaryVelocity(stationary));
+        }
+        Ok(())
+    }
+
+    /// Whether `mm` lies inside the travel bounds, inclusive. NaN never does.
+    pub fn within_travel(&self, mm: f32) -> bool {
+        mm >= self.travel_minimum_mm && mm <= self.travel_maximum_mm
+    }
+}
+
 /// Plain values for one link, before the structural checks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkSettings {
@@ -123,22 +153,7 @@ impl LinkConfig {
             }
         }
         if let Some(geometry) = &settings.geometry {
-            let scale = geometry.mm_per_turn;
-            if !(scale.is_finite() && scale > 0.0) {
-                return Err(LinkConfigError::Scale(scale));
-            }
-            let (minimum_mm, maximum_mm) = (geometry.travel_minimum_mm, geometry.travel_maximum_mm);
-            if !(minimum_mm.is_finite() && maximum_mm.is_finite() && minimum_mm < maximum_mm) {
-                return Err(LinkConfigError::Travel {
-                    minimum_mm,
-                    maximum_mm,
-                });
-            }
-            // Touchdown entry compares speed against it; NaN would let a moving axis pass.
-            let stationary = geometry.stationary_velocity_mm_s;
-            if !(stationary.is_finite() && stationary > 0.0) {
-                return Err(LinkConfigError::StationaryVelocity(stationary));
-            }
+            geometry.check()?;
         }
         Ok(Self {
             usb_serial_text: settings.usb_serial,

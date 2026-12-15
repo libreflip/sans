@@ -9,7 +9,7 @@ use sans_odrive::fake_fibre::*;
 use sans_odrive::fixture::link_settings;
 use sans_odrive::{
     spawn_link, CommandResult, LinkCommand, LinkConfig, LinkEvent, LinkHandle, LinkPhase,
-    LinkRunner, LinkSettings, Priority, Ticket,
+    LinkRunner, LinkSettings, LinkWriter, Priority, Ticket,
 };
 
 /// Bound for waits that include a whole connection gate: about 1273 descriptor
@@ -36,6 +36,7 @@ fn config_with_open_ms(device_open_ms: u64) -> LinkConfig {
 
 struct Link {
     handle: LinkHandle,
+    writer: LinkWriter,
     _runner: LinkRunner,
     events: Receiver<LinkEvent>,
     seen: Vec<LinkEvent>,
@@ -48,9 +49,11 @@ impl Link {
 
     fn start_with(opener: &FakeOpener, config: LinkConfig) -> Self {
         let (sender, events) = mpsc::channel();
-        let (handle, runner) = spawn_link(config, Box::new(opener.clone()), sender).unwrap();
+        let (handle, writer, runner) =
+            spawn_link(config, Box::new(opener.clone()), sender).unwrap();
         Self {
             handle,
+            writer,
             _runner: runner,
             events,
             seen: Vec::new(),
@@ -72,8 +75,8 @@ impl Link {
         }
     }
 
-    fn submit(&self, command: LinkCommand, priority: Priority) -> Ticket {
-        self.handle
+    fn submit(&mut self, command: LinkCommand, priority: Priority) -> Ticket {
+        self.writer
             .submit(command, priority)
             .expect("the link is open")
     }
@@ -361,7 +364,7 @@ fn stopped_runner_rejects_commands_and_leaves_no_fresh_sample() {
 
     let deadline = Instant::now() + GATE_WAIT;
     while link
-        .handle
+        .writer
         .submit(LinkCommand::Disarm, Priority::Urgent)
         .is_ok()
     {
@@ -369,7 +372,7 @@ fn stopped_runner_rejects_commands_and_leaves_no_fresh_sample() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
-        link.handle.submit(LinkCommand::Disarm, Priority::Urgent),
+        link.writer.submit(LinkCommand::Disarm, Priority::Urgent),
         Err(sans_odrive::LinkClosed)
     );
     assert!(link.handle.fresh_sample(Instant::now()).is_none());

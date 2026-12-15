@@ -6,8 +6,9 @@ use std::time::Duration;
 use eframe::egui;
 use sans_core::{
     CapturePair, CapturePreview, CaptureStatus, CapturedFrame, ControllerClosed, ControllerHandle,
-    ControllerIntent, PreviewImage, StopStatus,
+    ControllerIntent, PreviewImage,
 };
+use sans_lift::StopStatus;
 
 use crate::screen::{self, Header};
 use crate::stop::{show_stop, stop_actions, stop_header};

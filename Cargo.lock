@@ -2882,6 +2882,7 @@ dependencies = [
  "log",
  "pollster",
  "sans-core",
+ "sans-lift",
  "sans-monospace",
  "sans-odrive",
  "serde_json",
@@ -2897,6 +2898,7 @@ dependencies = [
  "libc",
  "log",
  "rscam",
+ "sans-lift",
  "sans-odrive",
  "serde",
  "serde_json",
@@ -2917,10 +2919,21 @@ dependencies = [
  "env_logger",
  "image",
  "sans-core",
+ "sans-lift",
  "sans-monospace",
  "sans-odrive",
  "serde",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "sans-lift"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "sans-lift",
+ "sans-odrive",
+ "thiserror 2.0.19",
 ]
 
 [[package]]

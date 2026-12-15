@@ -15,7 +15,7 @@ use super::cycle::Cycle;
 use super::{CaptureStatus, ControllerIntent, Led};
 use crate::camera::CapturePair;
 use crate::config::PickupProfile;
-use crate::lift::{LiftFault, LiftOutcome, OperationId};
+use sans_lift::{LiftFault, LiftOutcome, OperationId};
 
 /// Where the operator is in the journey from boot to a running Scan session.
 pub(super) enum Workflow {

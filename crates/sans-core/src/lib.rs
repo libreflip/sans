@@ -7,8 +7,6 @@ mod camera;
 mod config;
 mod controller;
 mod device_values;
-mod lift;
-mod stop;
 
 #[cfg(target_os = "linux")]
 pub use crate::camera::{
@@ -31,9 +29,4 @@ pub use crate::controller::{
     MachineFactory, MachineScreen, OpenedBoard, PageWidthEntry, Relay, ScanReadiness, ScanView,
     SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary,
 };
-pub use crate::device_values::link_settings;
-pub use crate::lift::{
-    LiftEvent, LiftFault, LiftOperations, LiftOutcome, LiftRejection, LiftRequest, LiftStatus,
-    LinkPort, OperationId, PageTurnLeg, StopCause, StopEvidence, TouchdownHold, VacuumEvidence,
-};
-pub use crate::stop::{ClearRefused, Relays, StopControl, StopStatus, StopVerdict};
+pub use crate::device_values::{lift_settings, link_settings};

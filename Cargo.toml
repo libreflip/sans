@@ -4,6 +4,7 @@ members = [
     "crates/sans-app",
     "crates/sans-core",
     "crates/sans-diag",
+    "crates/sans-lift",
     "crates/sans-monospace",
     "crates/sans-odrive",
 ]
