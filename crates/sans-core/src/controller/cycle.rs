@@ -21,13 +21,15 @@
 //! 4. A lift to the classification anchor. From there the classifier watches
 //!    for a lost seal, halfway between the Unsealed and Sealed drops. Up to
 //!    the wiggle start, the vacuum-on wiggle down, Flutter fan off, up to the
-//!    blower-on anchor, Turn blower on, up to the vacuum-off anchor, vacuum
-//!    off (classification ends), and up to the final lift. The suction box
-//!    stays there with the Turn blower on.
+//!    blower-on anchor, and Turn blower on. Classification ends there: the
+//!    blower takes the page off the suction box, so a lost seal is expected.
+//!    Then up to the vacuum-off anchor, vacuum off, and up to the final lift.
+//!    The suction box stays there with the Turn blower on.
 //! 5. Both Page records and the attempt record are saved. Only then does the
 //!    next Sequence pair begin, back at step 1.
 //!
-//! From the dwell on, drops below half the Unsealed drop mean a vacuum fault.
+//! From the dwell until Turn blower on, drops below half the Unsealed drop
+//! mean a vacuum fault.
 //!
 //! A pickup failure cancels any running lift, switches the relays `ALL OFF`,
 //! logs the attempt and blocks the session. A failed dwell, or a Camera
@@ -372,12 +374,13 @@ impl ScanSession {
             },
             (Step::AfterLeg(leg), Input::Board(BoardCommand::Relay(relay, on), Ok(_))) => {
                 match (relay, on) {
-                    (Relay::Vacuum, false) => {
-                        // Classification ends once vacuum off is acknowledged.
-                        self.cycle.vacuum_off = true;
+                    (Relay::Vacuum, false) => self.cycle.vacuum_off = true,
+                    (Relay::TurnBlower, true) => {
+                        // Classification ends once the blower is on: it takes
+                        // the page off the suction box, so the seal goes.
+                        self.cycle.turn_blower_on = true;
                         self.cycle.classifier = None;
                     }
-                    (Relay::TurnBlower, true) => self.cycle.turn_blower_on = true,
                     _ => {}
                 }
                 self.leg(next_leg(leg), &mut out);
@@ -1322,7 +1325,7 @@ mod tests {
             driver.session.left_sequence, 0,
             "not advanced before the save"
         );
-        // Classification ended at vacuum off: a lost seal no longer counts.
+        // Classification ended at Turn blower on: a lost seal no longer counts.
         driver.pressure(0.0, 3);
         assert!(driver.take_log().is_empty());
 
@@ -1416,6 +1419,34 @@ mod tests {
             assert_eq!(record.failed_leg, None);
             assert_eq!(driver.session.left_sequence, 0);
         }
+    }
+
+    #[test]
+    fn the_blower_taking_the_page_off_is_not_a_lost_seal() {
+        let mut driver = Driver::new();
+        driver.run_to_dwell();
+        driver.acquire();
+        for _ in 0..4 {
+            driver.finish(LiftOutcome::Completed(None));
+        }
+        assert_eq!(
+            driver.take_log().last().map(String::as_str),
+            Some("ToVacuumOff NotConfirmedOff")
+        );
+
+        driver.pressure(1.0, 3);
+        driver.pressure(0.0, 3);
+        assert!(driver.take_log().is_empty(), "the turn goes on");
+        driver.finish(LiftOutcome::Completed(None));
+        driver.finish(LiftOutcome::Completed(None));
+        assert_eq!(
+            driver.take_log(),
+            [
+                "Vacuum off",
+                "ToFinalLift ConfirmedOff",
+                "save Turned 0 pages=true"
+            ]
+        );
     }
 
     #[test]
