@@ -807,16 +807,19 @@ impl Classifier {
         (self.unsealed_run >= self.needed).then_some(Verdict::SealLost)
     }
 
-    /// End the dwell. An acquired page's Sealed drop is the mean of the rest
-    /// of the dwell, or the confirming drop if no reading followed it.
+    /// End the dwell. A dwell ending on a weak run is a vacuum fault, even
+    /// after acquisition. An acquired page's Sealed drop is the mean of the
+    /// rest of the dwell, or the confirming drop if no reading followed it.
     pub(super) fn end_dwell(&mut self) -> DwellEnd {
         self.dwelling = false;
+        if self.weak_run >= self.needed {
+            return DwellEnd::VacuumFault;
+        }
         match self.sealed {
             Some((confirming, _, 0)) => DwellEnd::Sealed(confirming),
             Some((_, sum, count)) => DwellEnd::Sealed(sum / count as f32),
-            None if !self.dwell_readings => DwellEnd::NoReadings,
-            None if self.weak_run >= self.needed => DwellEnd::VacuumFault,
-            None => DwellEnd::NeverSealed,
+            None if self.dwell_readings => DwellEnd::NeverSealed,
+            None => DwellEnd::NoReadings,
         }
     }
 
@@ -1059,6 +1062,13 @@ mod tests {
         let mut weak = classifier();
         assert_eq!(verdicts(&mut weak, &[1.0, 0.49, 0.1, 0.0]), []);
         assert_eq!(weak.end_dwell(), DwellEnd::VacuumFault);
+        // Also once acquired: the vacuum gave out before the dwell ended.
+        let mut collapsed = classifier();
+        assert_eq!(
+            verdicts(&mut collapsed, &[2.0, 2.0, 2.0, 0.4, 0.4, 0.4]),
+            [Verdict::Acquired]
+        );
+        assert_eq!(collapsed.end_dwell(), DwellEnd::VacuumFault);
         // After the dwell each run counts at once, during the legs.
         let mut acquired = classifier();
         verdicts(&mut acquired, &[2.0; 3]);
