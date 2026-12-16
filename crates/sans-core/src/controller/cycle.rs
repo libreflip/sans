@@ -36,8 +36,9 @@
 //! A pickup failure cancels any running lift, switches the relays `ALL OFF`,
 //! logs the attempt and blocks the session. A failed dwell, or a Camera
 //! failure during the hold, lifts the suction box clear of the book once
-//! `ALL OFF` is acknowledged; the Camera failure blocks as Capture blocked; a failed save after the turn switches `ALL OFF` and blocks as
-//! Save blocked, keeping the canonical pair. A session blocks only once the
+//! `ALL OFF` is acknowledged; the Camera failure blocks as Capture blocked.
+//! A failed save after the turn switches `ALL OFF` and blocks as Save
+//! blocked, keeping the canonical pair. A session blocks only once the
 //! lift operation completed or was cancelled and `ALL OFF` was acknowledged;
 //! a lift fault during that cleanup, a failed board command or a refused
 //! lift request latches Stop instead.
