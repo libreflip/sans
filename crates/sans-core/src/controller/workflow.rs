@@ -43,6 +43,8 @@ pub(super) enum Workflow {
     },
     /// A Scan session is running.
     Scanning(Box<ScanSession>),
+    /// Abort Book ended the Scan session in `directory`.
+    BookAborted { directory: PathBuf },
 }
 
 impl Workflow {
@@ -51,11 +53,12 @@ impl Workflow {
     }
 
     /// The intent the physical button stands for in this state: New Book
-    /// from Idle, Start from Ready and Stop while the machine is active.
+    /// from Idle or Book aborted, Start from Ready and Stop while the
+    /// machine is active.
     /// Elsewhere the button is inert.
     pub(super) fn button_intent(&self) -> Option<ControllerIntent> {
         match self {
-            Self::Idle => Some(ControllerIntent::NewBook),
+            Self::Idle | Self::BookAborted { .. } => Some(ControllerIntent::NewBook),
             Self::Ready { .. } => Some(ControllerIntent::Start),
             Self::Homing(_) | Self::Scanning(_) => Some(ControllerIntent::Stop),
             Self::Setup { .. } | Self::PageWidth { .. } => None,
@@ -70,7 +73,9 @@ impl Workflow {
         match self {
             Self::Homing(_) | Self::Scanning(_) => Led::Amber,
             Self::Ready { .. } => Led::Green,
-            Self::Setup { .. } | Self::Idle | Self::PageWidth { .. } => Led::Blue,
+            Self::Setup { .. } | Self::Idle | Self::PageWidth { .. } | Self::BookAborted { .. } => {
+                Led::Blue
+            }
         }
     }
 
@@ -223,6 +228,12 @@ mod tests {
             (Workflow::Idle, Some(ControllerIntent::NewBook)),
             (Workflow::PageWidth { rejected_mm: None }, None),
             (
+                Workflow::BookAborted {
+                    directory: PathBuf::new(),
+                },
+                Some(ControllerIntent::NewBook),
+            ),
+            (
                 Workflow::Ready {
                     page_width_mm: 200,
                     notice: None,
@@ -254,6 +265,10 @@ mod tests {
                 .led(false),
             Led::Amber
         );
+        let aborted = Workflow::BookAborted {
+            directory: PathBuf::new(),
+        };
+        assert_eq!(aborted.led(false), Led::Blue);
         assert_eq!(ready.led(true), Led::Red);
     }
 

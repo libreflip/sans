@@ -65,6 +65,13 @@ fn write_headless_fixture_renders() {
     shoot(&mut session, "scanning");
     session.tap_label("Session");
     shoot(&mut session, "session");
+    session.tap_label("Back");
+    // The fixture Monospace streams no pressure, so pickup gets no verdict.
+    session.wait_for_label("Scan blocked");
+    shoot(&mut session, "scan-blocked");
+    session.tap_label("Abort Book");
+    session.wait_for_label("Book aborted");
+    shoot(&mut session, "book-aborted");
     session.tap_label("Stop");
     session.wait_for_label("Stop confirmed");
     shoot(&mut session, "confirmed-stop");
