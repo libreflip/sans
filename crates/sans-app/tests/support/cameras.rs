@@ -104,7 +104,7 @@ impl MachineFactory for FixtureFactory {
         let Self::Scanner { .. } = self else {
             return None;
         };
-        let board: Box<dyn MachineBoard> = Box::new(QuietBoard);
+        let board: Box<dyn MachineBoard> = Box::<QuietBoard>::default();
         Some(Ok((board, SetupDiagnostic::ready("Monospace", "fixture"))))
     }
 

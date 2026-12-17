@@ -102,7 +102,7 @@ pub(crate) fn show_capture_preview(
     handle: &ControllerHandle,
     preview: &CapturePreview,
     finder: &mut Viewfinder,
-    home_allowed: bool,
+    prepare_allowed: bool,
     exit: impl FnOnce(&mut egui::Ui),
 ) -> Result<(), ControllerClosed> {
     let mut header = match &preview.status {
@@ -114,17 +114,17 @@ pub(crate) fn show_capture_preview(
         header.trailing = Some(&warning_tag);
     }
     header.scroll_id = "diagnostic-preview";
-    let offer_home = home_allowed && preview.status != CaptureStatus::Capturing;
+    let offer_prepare = prepare_allowed && preview.status != CaptureStatus::Capturing;
     let mut result = Ok(());
     screen::show(
         ui,
         header,
-        if offer_home { 2 } else { 1 },
+        if offer_prepare { 2 } else { 1 },
         |ui| {
-            if offer_home
-                && screen::button(ui, "Home lift axis", Some(Icon::Home), Key::Normal).clicked()
+            if offer_prepare
+                && screen::button(ui, "Prepare", Some(Icon::Home), Key::Normal).clicked()
             {
-                result = workflow::send(ui, handle, ControllerIntent::Home);
+                result = workflow::send(ui, handle, ControllerIntent::Prepare);
             }
             result = result.and(stop_actions(
                 ui,

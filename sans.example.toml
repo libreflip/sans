@@ -2,7 +2,7 @@
 # Copy this file to the normal config path or let Sans generate it there.
 # Every <...> value and zero page-width bound must be commissioned before use.
 
-schema_version = 4
+schema_version = 5
 data_root = "scans"
 
 [boards]
@@ -91,9 +91,7 @@ camera_capture_ms = 5000
 stop_terminal_ms = 500
 
 [pickup]
-# Thresholds and confirmation_samples must be positive; thresholds must be ordered.
-vacuum_working_drop_mbar = 0.5
-pickup_drop_mbar = 1.2
+# confirmation_samples must be positive. Machine preparation calibrates the thresholds.
 confirmation_samples = 3
 
 [motion]

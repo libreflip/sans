@@ -13,20 +13,32 @@
 //!    turn the Turn blower stays on until the Touchdown's descent cutoff.
 //! 2. While the Touchdown hold presses the book flat, the Capture pair. The
 //!    attempt's first valid pair is canonical.
-//! 3. Vacuum and Flutter fan on, then a lift to the classification anchor,
-//!    where the classifier starts.
-//! 4. Once the page is acquired: up to the wiggle start, the vacuum-on wiggle
-//!    down, Flutter fan off, up to the blower-on anchor, Turn blower on, up to
-//!    the vacuum-off anchor, vacuum off (classification ends), and up to the
-//!    final lift. The suction box stays there with the Turn blower on.
+//! 3. Vacuum and Flutter fan on, then a half-second dwell in the Touchdown
+//!    hold. The page is acquired once `confirmation_samples` consecutive
+//!    Pressure drops reach the Pickup threshold (the Unsealed drop + 5σ), and
+//!    the rest of the dwell gives the attempt's Sealed drop. A dwell that ends
+//!    first is `never_sealed`, before any lift.
+//! 4. A lift to the classification anchor. From there the classifier watches
+//!    for a lost seal, halfway between the Unsealed and Sealed drops. Up to
+//!    the wiggle start, the vacuum-on wiggle down, Flutter fan off, up to the
+//!    blower-on anchor, and Turn blower on. Classification ends there: the
+//!    blower takes the page off the suction box, so a lost seal is expected.
+//!    Then up to the vacuum-off anchor, vacuum off, and up to the final lift.
+//!    The suction box stays there with the Turn blower on.
 //! 5. Both Page records and the attempt record are saved. Only then does the
 //!    next Sequence pair begin, back at step 1.
 //!
+//! `confirmation_samples` consecutive drops below half the Unsealed drop
+//! mean a vacuum fault: at once from the end of the dwell until Turn blower
+//! on, and as the dwell's verdict if it ends with them. Earlier in the dwell
+//! the vacuum is still spinning up, so they do not count yet.
+//!
 //! A pickup failure cancels any running lift, switches the relays `ALL OFF`,
-//! logs the attempt and blocks the session. A Camera failure during the hold
-//! lifts the suction box clear of the book first and blocks as Capture
-//! blocked; a failed save after the turn switches `ALL OFF` and blocks as
-//! Save blocked, keeping the canonical pair. A session blocks only once the
+//! logs the attempt and blocks the session. A failed dwell, or a Camera
+//! failure during the hold, lifts the suction box clear of the book once
+//! `ALL OFF` is acknowledged; the Camera failure blocks as Capture blocked.
+//! A failed save after the turn switches `ALL OFF` and blocks as Save
+//! blocked, keeping the canonical pair. A session blocks only once the
 //! lift operation completed or was cancelled and `ALL OFF` was acknowledged;
 //! a lift fault during that cleanup, a failed board command or a refused
 //! lift request latches Stop instead.
@@ -43,6 +55,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 
+use super::calibration::VacuumCalibration;
 use super::persist::{AttemptRecord, AttemptResult, SaveRequest};
 use super::workflow::ScanSession;
 use super::{CaptureStatus, Relay, ScanBlock};
@@ -53,8 +66,8 @@ use sans_lift::{LiftFault, LiftOutcome, LiftRequest, PageTurnLeg, VacuumEvidence
 /// The least wait from the `VACUUM OFF` acknowledgement to the Pressure baseline.
 pub(super) const BASELINE_WAIT: Duration = Duration::from_secs(1);
 
-/// How long the classifier may take at the classification anchor.
-pub(super) const CLASSIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the Touchdown hold dwells with the vacuum on to decide the pickup.
+pub(super) const DWELL: Duration = Duration::from_millis(500);
 
 /// A Monospace command the cycle waits on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +76,8 @@ pub(super) enum BoardCommand {
     AllOff,
     /// `PRESS?`, answered with millibar.
     ReadPressure,
+    /// `PRESS START` or `PRESS STOP`.
+    PressureStream(bool),
 }
 
 /// Something that happened to the Scan session.
@@ -124,21 +139,23 @@ pub(super) enum Step {
     Capturing,
     /// Touchdown is done; switching the Turn blower off, vacuum and Flutter fan on.
     Pickup,
+    /// The Touchdown hold dwells with the vacuum on to decide the pickup.
+    Dwell {
+        until: Instant,
+    },
     /// A page-turn leg is running.
     Leg(PageTurnLeg),
     /// A leg finished and its relay command is out.
     AfterLeg(PageTurnLeg),
-    /// Stationary at the classification anchor, waiting for a verdict.
-    Classifying {
-        until: Instant,
-    },
     Saving,
     /// Waiting for a lift operation to finish and `ALL OFF` after a
-    /// failure, then blocking as `then`.
+    /// failure, then blocking as `then`. With `lift_away`, the suction box
+    /// lifts clear of the book once `ALL OFF` is acknowledged.
     CleaningUp {
         lift: bool,
         relays: bool,
         then: ScanBlock,
+        lift_away: bool,
     },
     Blocked(ScanBlock),
     /// Retry Save is switching the Turn blower back on.
@@ -166,7 +183,9 @@ enum Cleanup {
 #[derive(Clone, Debug)]
 pub(super) struct Cycle {
     pub(super) step: Step,
-    pickup: PickupProfile,
+    /// Consecutive samples a pickup verdict needs.
+    needed: u32,
+    calibration: VacuumCalibration,
     record: AttemptRecord,
     /// An attempt started and its record is not yet saved.
     unlogged: bool,
@@ -178,10 +197,11 @@ pub(super) struct Cycle {
 }
 
 impl Cycle {
-    pub(super) fn new(pickup: &PickupProfile) -> Self {
+    pub(super) fn new(pickup: &PickupProfile, calibration: VacuumCalibration) -> Self {
         Self {
             step: Step::Starting,
-            pickup: pickup.clone(),
+            needed: pickup.confirmation_samples,
+            calibration,
             record: AttemptRecord::default(),
             unlogged: false,
             vacuum_off: false,
@@ -203,7 +223,7 @@ impl ScanSession {
     /// The next deadline the controller must report as [`Input::Tick`].
     pub(super) fn next_wakeup(&self) -> Option<Instant> {
         match self.cycle.step {
-            Step::BaselineWait { until } | Step::Classifying { until } => Some(until),
+            Step::BaselineWait { until } | Step::Dwell { until } => Some(until),
             _ => None,
         }
     }
@@ -319,15 +339,23 @@ impl ScanSession {
                 out.push(Effect::Board(BoardCommand::Relay(Relay::FlutterFan, true)));
             }
             (Step::Pickup, Input::Board(BoardCommand::Relay(Relay::FlutterFan, true), Ok(_))) => {
-                self.leg(PageTurnLeg::ToClassificationStart, &mut out);
+                self.cycle.record.dwell_started_at = Some(stamp(wall));
+                self.cycle.classifier =
+                    Some(Classifier::new(&self.cycle.calibration, self.cycle.needed));
+                self.cycle.step = Step::Dwell { until: now + DWELL };
             }
+            (Step::Dwell { until }, Input::Tick) if now >= until => self.end_dwell(&mut out),
             (Step::Leg(leg), Input::LiftFinished(LiftOutcome::Completed(_))) => match leg {
                 PageTurnLeg::ToClassificationStart => {
+                    // A lost seal counts from the anchor on.
                     self.cycle.record.classification_started_at = Some(stamp(wall));
-                    self.cycle.classifier = Some(Classifier::new(&self.cycle.pickup));
-                    self.cycle.step = Step::Classifying {
-                        until: now + CLASSIFY_TIMEOUT,
-                    };
+                    if let (Some(classifier), Some(threshold)) = (
+                        self.cycle.classifier.as_mut(),
+                        self.cycle.record.seal_lost_threshold_mbar,
+                    ) {
+                        classifier.watch_seal(threshold);
+                    }
+                    self.leg(PageTurnLeg::ToWiggleStart, &mut out);
                 }
                 PageTurnLeg::ToFinalLift => {
                     self.cycle.record.result = AttemptResult::Turned;
@@ -349,24 +377,18 @@ impl ScanSession {
             },
             (Step::AfterLeg(leg), Input::Board(BoardCommand::Relay(relay, on), Ok(_))) => {
                 match (relay, on) {
-                    (Relay::Vacuum, false) => {
-                        // Classification ends once vacuum off is acknowledged.
-                        self.cycle.vacuum_off = true;
+                    (Relay::Vacuum, false) => self.cycle.vacuum_off = true,
+                    (Relay::TurnBlower, true) => {
+                        // Classification ends once the blower is on: it takes
+                        // the page off the suction box, so the seal goes.
+                        self.cycle.turn_blower_on = true;
                         self.cycle.classifier = None;
                     }
-                    (Relay::TurnBlower, true) => self.cycle.turn_blower_on = true,
                     _ => {}
                 }
                 self.leg(next_leg(leg), &mut out);
             }
             (_, Input::Pressure(mbar)) => self.classify(wall, mbar, &mut out),
-            (Step::Classifying { until }, Input::Tick) if now >= until => self.fail(
-                AttemptResult::NoVerdict,
-                "no pressure verdict at the classification anchor".into(),
-                Cleanup::None,
-                ScanBlock::Other,
-                &mut out,
-            ),
             (Step::Saving, Input::Saved(Ok(()))) => {
                 self.left_sequence += 2;
                 self.attempt = 1;
@@ -394,10 +416,30 @@ impl ScanSession {
                     LiftOutcome::Completed(_) => self.cleaned_up(false, relays, then, &mut out),
                 }
             }
-            (Step::CleaningUp { lift, then, .. }, Input::Board(BoardCommand::AllOff, Ok(_))) => {
+            (
+                Step::CleaningUp {
+                    lift,
+                    lift_away,
+                    then,
+                    ..
+                },
+                Input::Board(BoardCommand::AllOff, Ok(_)),
+            ) => {
                 self.cycle.vacuum_off = true;
                 self.cycle.turn_blower_on = false;
-                self.cleaned_up(lift, true, then, &mut out);
+                if lift_away {
+                    // The hold still presses the book: lift off it, vacuum off.
+                    self.cycle.step = Step::CleaningUp {
+                        lift: true,
+                        relays: true,
+                        lift_away: false,
+                        then,
+                    };
+                    let request = self.leg_request(PageTurnLeg::ToClassificationStart);
+                    out.push(Effect::Lift(request, self.cycle.vacuum()));
+                } else {
+                    self.cleaned_up(lift, true, then, &mut out);
+                }
             }
             // A Camera failure before a valid pair does not use up the attempt.
             (Step::Blocked(ScanBlock::Capture), Input::RetryCapture) => {
@@ -471,8 +513,8 @@ impl ScanSession {
         self.cycle.record = AttemptRecord {
             left_sequence: self.left_sequence,
             attempt: self.attempt,
-            vacuum_working_threshold_mbar: self.cycle.pickup.vacuum_working_drop_mbar,
-            pickup_threshold_mbar: self.cycle.pickup.pickup_drop_mbar,
+            vacuum_working_threshold_mbar: self.cycle.calibration.vacuum_working_threshold_mbar(),
+            pickup_threshold_mbar: self.cycle.calibration.pickup_threshold_mbar(),
             ..AttemptRecord::default()
         };
         self.cycle.unlogged = true;
@@ -497,11 +539,50 @@ impl ScanSession {
 
     fn leg(&mut self, leg: PageTurnLeg, out: &mut Vec<Effect>) {
         self.cycle.step = Step::Leg(leg);
-        let request = LiftRequest::PageTurnLeg {
+        out.push(Effect::Lift(self.leg_request(leg), self.cycle.vacuum()));
+    }
+
+    fn leg_request(&self, leg: PageTurnLeg) -> LiftRequest {
+        LiftRequest::PageTurnLeg {
             leg,
             page_width_mm: f32::from(self.page_width_mm),
+        }
+    }
+
+    /// Decide the pickup at the end of the dwell.
+    fn end_dwell(&mut self, out: &mut Vec<Effect>) {
+        let Some(classifier) = self.cycle.classifier.as_mut() else {
+            return;
         };
-        out.push(Effect::Lift(request, self.cycle.vacuum()));
+        let (result, detail) = match classifier.end_dwell() {
+            DwellEnd::Sealed(sealed) => {
+                let record = &mut self.cycle.record;
+                record.sealed_drop_mbar = Some(sealed);
+                record.seal_lost_threshold_mbar =
+                    Some(self.cycle.calibration.seal_lost_threshold_mbar(sealed));
+                self.leg(PageTurnLeg::ToClassificationStart, out);
+                return;
+            }
+            DwellEnd::NeverSealed => (
+                AttemptResult::NeverSealed,
+                "pickup failed: the page did not seal",
+            ),
+            DwellEnd::VacuumFault => (
+                AttemptResult::VacuumFault,
+                "pickup failed: the vacuum is not working",
+            ),
+            DwellEnd::NoReadings => (
+                AttemptResult::NoVerdict,
+                "no pressure readings during the dwell",
+            ),
+        };
+        self.fail(
+            result,
+            detail.into(),
+            Cleanup::LiftAway,
+            ScanBlock::Other,
+            out,
+        );
     }
 
     fn classify(&mut self, wall: SystemTime, mbar: f32, out: &mut Vec<Effect>) {
@@ -524,15 +605,12 @@ impl ScanSession {
         let (result, detail) = match verdict {
             Verdict::Acquired => {
                 record.acquired_at = Some(stamp(wall));
-                if matches!(self.cycle.step, Step::Classifying { .. }) {
-                    self.leg(PageTurnLeg::ToWiggleStart, out);
-                }
                 return;
             }
             Verdict::VacuumFault => (AttemptResult::VacuumFault, "the vacuum is not working"),
-            Verdict::NeverSealed => (AttemptResult::NeverSealed, "the page did not seal"),
             Verdict::SealLost => (AttemptResult::SealLost, "the page lost its seal"),
         };
+        // Only acquisition is decided during the dwell; the rest are in the legs.
         self.fail(
             result,
             format!("pickup failed: {detail}"),
@@ -559,33 +637,30 @@ impl ScanSession {
         if let Step::Leg(leg) = self.cycle.step {
             record.failed_leg = Some(format!("{leg:?}"));
         }
-        let lift = match cleanup {
-            Cleanup::Cancel if matches!(self.cycle.step, Step::Leg(_) | Step::Touchdown) => {
-                out.push(Effect::CancelLift);
-                true
-            }
-            Cleanup::LiftAway => {
-                let request = LiftRequest::PageTurnLeg {
-                    leg: PageTurnLeg::ToClassificationStart,
-                    page_width_mm: f32::from(self.page_width_mm),
-                };
-                out.push(Effect::Lift(request, self.cycle.vacuum()));
-                true
-            }
-            _ => false,
-        };
+        let lift = matches!(cleanup, Cleanup::Cancel)
+            && matches!(self.cycle.step, Step::Leg(_) | Step::Touchdown);
+        if lift {
+            out.push(Effect::CancelLift);
+        }
+        let lift_away = cleanup == Cleanup::LiftAway;
         self.cycle.classifier = None;
         self.cycle.step = Step::CleaningUp {
             lift,
             relays: false,
             then,
+            lift_away,
         };
         out.push(Effect::Board(BoardCommand::AllOff));
     }
 
     fn cleaned_up(&mut self, lift: bool, relays: bool, then: ScanBlock, out: &mut Vec<Effect>) {
         if lift || !relays {
-            self.cycle.step = Step::CleaningUp { lift, relays, then };
+            self.cycle.step = Step::CleaningUp {
+                lift,
+                relays,
+                lift_away: false,
+                then,
+            };
             return;
         }
         self.cycle.step = Step::Blocked(then);
@@ -651,78 +726,107 @@ fn stamp(wall: SystemTime) -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Verdict {
     VacuumFault,
-    NeverSealed,
     Acquired,
     SealLost,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Band {
-    BelowWorking,
-    Working,
-    Pickup,
+/// How the dwell ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DwellEnd {
+    /// Acquired, with the attempt's Sealed drop.
+    Sealed(f32),
+    /// Readings arrived, but the page never sealed.
+    NeverSealed,
+    /// The dwell ended with drops still below the Vacuum-working threshold.
+    VacuumFault,
+    /// No reading arrived.
+    NoReadings,
 }
 
-/// Counts consecutive samples in one Pressure-drop band, with no smoothing.
-/// Before acquisition, `needed` samples in one band decide the verdict; after
-/// it, `needed` samples below the Pickup threshold mean the seal was lost.
+/// Counts consecutive raw Pressure drops against the calibrated thresholds,
+/// with no smoothing. During the dwell, `needed` drops at the Pickup
+/// threshold acquire the page; once [`Classifier::watch_seal`] sets the
+/// Seal-lost threshold, `needed` drops below it lose the seal. `needed`
+/// drops below the Vacuum-working threshold are a vacuum fault after the
+/// dwell, and decide its end; during it the vacuum is still spinning up.
 #[derive(Clone, Debug)]
 pub(super) struct Classifier {
     working_mbar: f32,
     pickup_mbar: f32,
+    seal_lost_mbar: Option<f32>,
     needed: u32,
-    acquired: bool,
-    band: Option<Band>,
-    run: u32,
+    dwelling: bool,
+    /// Whether any reading arrived during the dwell.
+    dwell_readings: bool,
+    /// Once acquired: the confirming drop, then the sum and count of the
+    /// dwell's drops after it.
+    sealed: Option<(f32, f32, u32)>,
+    weak_run: u32,
+    strong_run: u32,
+    unsealed_run: u32,
 }
 
 impl Classifier {
-    pub(super) fn new(pickup: &PickupProfile) -> Self {
+    pub(super) fn new(calibration: &VacuumCalibration, needed: u32) -> Self {
         Self {
-            working_mbar: pickup.vacuum_working_drop_mbar,
-            pickup_mbar: pickup.pickup_drop_mbar,
-            needed: pickup.confirmation_samples,
-            acquired: false,
-            band: None,
-            run: 0,
+            working_mbar: calibration.vacuum_working_threshold_mbar(),
+            pickup_mbar: calibration.pickup_threshold_mbar(),
+            seal_lost_mbar: None,
+            needed,
+            dwelling: true,
+            dwell_readings: false,
+            sealed: None,
+            weak_run: 0,
+            strong_run: 0,
+            unsealed_run: 0,
         }
     }
 
     /// Count one sample's Pressure drop; a verdict once one is reached.
     pub(super) fn sample(&mut self, drop_mbar: f32) -> Option<Verdict> {
-        let band = if drop_mbar >= self.pickup_mbar {
-            Band::Pickup
-        } else if drop_mbar >= self.working_mbar {
-            Band::Working
-        } else {
-            Band::BelowWorking
-        };
-        if self.acquired {
-            self.run = if band == Band::Pickup {
-                0
-            } else {
-                self.run + 1
-            };
-            return (self.run >= self.needed).then_some(Verdict::SealLost);
+        let run = |run: u32, counts: bool| if counts { run + 1 } else { 0 };
+        self.weak_run = run(self.weak_run, drop_mbar < self.working_mbar);
+        if self.weak_run >= self.needed && !self.dwelling {
+            return Some(Verdict::VacuumFault);
         }
-        if self.band == Some(band) {
-            self.run += 1;
-        } else {
-            self.band = Some(band);
-            self.run = 1;
-        }
-        if self.run < self.needed {
+        if self.dwelling {
+            self.dwell_readings = true;
+            if let Some((_, sum, count)) = &mut self.sealed {
+                *sum += drop_mbar;
+                *count += 1;
+                return None;
+            }
+            self.strong_run = run(self.strong_run, drop_mbar >= self.pickup_mbar);
+            if self.strong_run >= self.needed {
+                self.sealed = Some((drop_mbar, 0.0, 0));
+                return Some(Verdict::Acquired);
+            }
             return None;
         }
-        Some(match band {
-            Band::Pickup => {
-                self.acquired = true;
-                self.run = 0;
-                Verdict::Acquired
-            }
-            Band::Working => Verdict::NeverSealed,
-            Band::BelowWorking => Verdict::VacuumFault,
-        })
+        let threshold = self.seal_lost_mbar?;
+        self.unsealed_run = run(self.unsealed_run, drop_mbar < threshold);
+        (self.unsealed_run >= self.needed).then_some(Verdict::SealLost)
+    }
+
+    /// End the dwell. A dwell ending on a weak run is a vacuum fault, even
+    /// after acquisition. An acquired page's Sealed drop is the mean of the
+    /// rest of the dwell, or the confirming drop if no reading followed it.
+    pub(super) fn end_dwell(&mut self) -> DwellEnd {
+        self.dwelling = false;
+        if self.weak_run >= self.needed {
+            return DwellEnd::VacuumFault;
+        }
+        match self.sealed {
+            Some((confirming, _, 0)) => DwellEnd::Sealed(confirming),
+            Some((_, sum, count)) => DwellEnd::Sealed(sum / count as f32),
+            None if self.dwell_readings => DwellEnd::NeverSealed,
+            None => DwellEnd::NoReadings,
+        }
+    }
+
+    /// Watch for a lost seal from now on.
+    pub(super) fn watch_seal(&mut self, seal_lost_mbar: f32) {
+        self.seal_lost_mbar = Some(seal_lost_mbar);
     }
 }
 
@@ -736,12 +840,26 @@ mod tests {
 
     const BASELINE: f32 = 1000.0;
 
-    fn pickup() -> PickupProfile {
-        PickupProfile {
-            vacuum_working_drop_mbar: 0.5,
-            pickup_drop_mbar: 1.2,
-            confirmation_samples: 3,
+    /// Unsealed drop 1.0 mbar, σ 0.05 mbar: the Pickup threshold is 1.25 and
+    /// the Vacuum-working threshold 0.5. A 2.0 Sealed drop loses its seal below 1.5.
+    fn calibration() -> VacuumCalibration {
+        VacuumCalibration {
+            vacuum_off_mbar: BASELINE,
+            vacuum_on_mbar: BASELINE - 1.0,
+            unsealed_drop_mbar: 1.0,
+            sigma_mbar: 0.05,
         }
+    }
+
+    fn classifier() -> Classifier {
+        Classifier::new(&calibration(), 3)
+    }
+
+    fn verdicts(classifier: &mut Classifier, drops: &[f32]) -> Vec<Verdict> {
+        drops
+            .iter()
+            .filter_map(|drop| classifier.sample(*drop))
+            .collect()
     }
 
     fn pair() -> CapturePair {
@@ -783,6 +901,7 @@ mod tests {
             }
             Effect::Board(BoardCommand::AllOff) => "ALL OFF".into(),
             Effect::Board(BoardCommand::ReadPressure) => "PRESS?".into(),
+            Effect::Board(command) => format!("{command:?}"),
             Effect::Lift(LiftRequest::Arm, _) => "Arm".into(),
             Effect::Lift(
                 LiftRequest::Touchdown {
@@ -822,7 +941,10 @@ mod tests {
 
     impl Driver {
         fn new() -> Self {
-            let session = ScanSession::new(PathBuf::from("/session"), 200, &pickup());
+            let pickup = PickupProfile {
+                confirmation_samples: 3,
+            };
+            let session = ScanSession::new(PathBuf::from("/session"), 200, &pickup, calibration());
             Self {
                 session,
                 now: Instant::now(),
@@ -875,8 +997,8 @@ mod tests {
             std::mem::take(&mut self.log)
         }
 
-        /// From the attempt's start to stationary at the classification anchor.
-        fn run_to_classification(&mut self) {
+        /// From the attempt's start to the dwell in the Touchdown hold.
+        fn run_to_dwell(&mut self) {
             if self.session.cycle.step == Step::Starting {
                 self.feed(Input::Begin);
                 self.finish(LiftOutcome::Completed(None));
@@ -884,36 +1006,96 @@ mod tests {
             self.advance(BASELINE_WAIT);
             self.finish(hold());
             self.feed(Input::Captured(Ok(Arc::new(pair()))));
-            self.finish(LiftOutcome::Completed(None));
         }
 
-        /// From acquisition to the save request at the final lift.
-        fn turn(&mut self) {
+        /// Acquire the page with a 2.0 mbar Sealed drop and end the dwell.
+        fn acquire(&mut self) {
             self.pressure(2.0, 3);
-            for _ in 0..5 {
+            self.advance(DWELL);
+        }
+
+        /// From the dwell to the save request at the final lift.
+        fn turn(&mut self) {
+            self.acquire();
+            for _ in 0..6 {
                 self.finish(LiftOutcome::Completed(None));
             }
         }
     }
 
     #[test]
-    fn classifier_decides_from_three_consecutive_raw_samples_in_one_band() {
-        let verdicts = |drops: &[f32]| {
-            let mut classifier = Classifier::new(&pickup());
-            drops
-                .iter()
-                .filter_map(|drop| classifier.sample(*drop))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(verdicts(&[0.1, 0.2, 0.49]), [Verdict::VacuumFault]);
-        assert_eq!(verdicts(&[0.5, 1.0, 1.19]), [Verdict::NeverSealed]);
-        assert_eq!(verdicts(&[1.2, 3.0, 1.2]), [Verdict::Acquired]);
-        // A band change restarts the run.
-        assert_eq!(verdicts(&[1.2, 1.3, 0.6, 1.2, 1.3]), []);
-        // After acquisition, three samples below Pickup lose the seal, whatever band.
+    fn the_dwell_acquires_from_consecutive_raw_drops_at_the_pickup_threshold() {
         assert_eq!(
-            verdicts(&[2.0, 2.0, 2.0, 1.0, 0.1, 2.0, 1.0, 0.1, 1.1]),
-            [Verdict::Acquired, Verdict::SealLost]
+            verdicts(&mut classifier(), &[1.25, 3.0, 1.25]),
+            [Verdict::Acquired]
+        );
+        // A sample below the threshold restarts the run.
+        assert_eq!(verdicts(&mut classifier(), &[1.3, 1.3, 1.2, 1.3, 1.3]), []);
+        // The Unsealed drop alone never acquires; the dwell's end decides.
+        let mut unsealed = classifier();
+        assert_eq!(verdicts(&mut unsealed, &[1.0; 10]), []);
+        assert_eq!(unsealed.end_dwell(), DwellEnd::NeverSealed);
+        assert_eq!(classifier().end_dwell(), DwellEnd::NoReadings);
+    }
+
+    #[test]
+    fn the_sealed_drop_is_the_mean_of_the_dwell_after_acquisition() {
+        let mut classifier = classifier();
+        // The confirming 1.3 is left out: the rest of the dwell averages 2.0.
+        verdicts(&mut classifier, &[0.9, 2.0, 2.0, 1.3, 3.0, 1.0]);
+
+        assert_eq!(classifier.end_dwell(), DwellEnd::Sealed(2.0));
+        // After the dwell, readings no longer move the Sealed drop or acquire.
+        assert_eq!(verdicts(&mut classifier, &[9.0; 3]), []);
+        // Acquired on the dwell's last reading: the confirming drop stands in.
+        let mut late = self::classifier();
+        verdicts(&mut late, &[1.3, 1.3, 1.7]);
+        assert_eq!(late.end_dwell(), DwellEnd::Sealed(1.7));
+    }
+
+    #[test]
+    fn a_vacuum_fault_is_three_drops_below_half_the_unsealed_drop() {
+        // The vacuum spins up during the dwell, so weak drops there decide
+        // only how it ends.
+        let mut spinning_up = classifier();
+        assert_eq!(verdicts(&mut spinning_up, &[0.0, 0.1, 0.49, 1.0]), []);
+        assert_eq!(spinning_up.end_dwell(), DwellEnd::NeverSealed);
+        let mut weak = classifier();
+        assert_eq!(verdicts(&mut weak, &[1.0, 0.49, 0.1, 0.0]), []);
+        assert_eq!(weak.end_dwell(), DwellEnd::VacuumFault);
+        // Also once acquired: the vacuum gave out before the dwell ended.
+        let mut collapsed = classifier();
+        assert_eq!(
+            verdicts(&mut collapsed, &[2.0, 2.0, 2.0, 0.4, 0.4, 0.4]),
+            [Verdict::Acquired]
+        );
+        assert_eq!(collapsed.end_dwell(), DwellEnd::VacuumFault);
+        // After the dwell each run counts at once, during the legs.
+        let mut acquired = classifier();
+        verdicts(&mut acquired, &[2.0; 3]);
+        acquired.end_dwell();
+        assert_eq!(verdicts(&mut acquired, &[0.5; 3]), []);
+        assert_eq!(
+            verdicts(&mut acquired, &[0.49, 0.1, 0.0]),
+            [Verdict::VacuumFault]
+        );
+    }
+
+    #[test]
+    fn the_seal_is_lost_below_halfway_between_the_unsealed_and_sealed_drops() {
+        let mut classifier = classifier();
+        verdicts(&mut classifier, &[2.0; 3]);
+        let DwellEnd::Sealed(sealed) = classifier.end_dwell() else {
+            panic!("not acquired");
+        };
+        // Before the anchor nothing but a vacuum fault counts.
+        assert_eq!(verdicts(&mut classifier, &[1.0; 3]), []);
+
+        classifier.watch_seal(calibration().seal_lost_threshold_mbar(sealed));
+        assert_eq!(verdicts(&mut classifier, &[1.5; 5]), [], "at the threshold");
+        assert_eq!(
+            verdicts(&mut classifier, &[1.49, 1.49, 1.6, 1.49, 1.49, 1.49]),
+            [Verdict::SealLost]
         );
     }
 
@@ -941,6 +1123,8 @@ mod tests {
             record.baseline_at.as_deref(),
             Some("1970-01-01T00:00:01.000Z")
         );
+        assert_eq!(record.pickup_threshold_mbar, 1.25);
+        assert_eq!(record.vacuum_working_threshold_mbar, 0.5);
 
         // The pair is taken while the Touchdown hold presses the book.
         driver.finish(hold());
@@ -950,14 +1134,16 @@ mod tests {
         driver.feed(Input::Captured(Ok(Arc::new(pair()))));
         assert_eq!(
             driver.take_log(),
-            [
-                "Vacuum on",
-                "FlutterFan on",
-                "ToClassificationStart NotConfirmedOff"
-            ]
+            ["Vacuum on", "FlutterFan on"],
+            "the hold dwells before any lift"
         );
         assert!(driver.session.canonical.is_some());
         assert_eq!(driver.session.capture, CaptureStatus::Ready);
+        assert_eq!(
+            driver.session.next_wakeup(),
+            Some(driver.now + DWELL),
+            "half a second"
+        );
     }
 
     #[test]
@@ -991,8 +1177,8 @@ mod tests {
 
         assert_eq!(
             driver.take_log(),
-            ["ToClassificationStart ConfirmedOff", "ALL OFF"],
-            "the box leaves the book before the session blocks"
+            ["ALL OFF", "ToClassificationStart ConfirmedOff"],
+            "the box leaves the book once the relays are off, before the session blocks"
         );
         assert_eq!(
             driver.session.blocked(),
@@ -1060,7 +1246,7 @@ mod tests {
     #[test]
     fn retry_save_switches_the_turn_blower_on_and_saves_the_same_pages_again() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
+        driver.run_to_dwell();
         driver.turn();
         driver.feed(Input::Saved(Err("disk full".into())));
         assert_eq!(driver.session.blocked(), Some(ScanBlock::Save));
@@ -1097,7 +1283,7 @@ mod tests {
     #[test]
     fn abort_book_parks_and_disarms_when_off_is_confirmed_and_a_park_is_given() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
+        driver.run_to_dwell();
         driver.turn();
         driver.feed(Input::Saved(Err("disk full".into())));
         driver.take_log();
@@ -1150,21 +1336,14 @@ mod tests {
     #[test]
     fn a_successful_turn_follows_the_anchors_and_saves_before_the_next_sequence_pair() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
-        assert!(driver.take_log().ends_with(
-            &[
-                "Vacuum on",
-                "FlutterFan on",
-                "ToClassificationStart NotConfirmedOff"
-            ]
-            .map(String::from)
-        ));
-        // Readings before the anchor were not counted; these acquire the page.
+        driver.run_to_dwell();
+        driver.take_log();
         driver.turn();
 
         assert_eq!(
             driver.take_log(),
             [
+                "ToClassificationStart NotConfirmedOff",
                 "ToWiggleStart NotConfirmedOff",
                 "Wiggle NotConfirmedOff",
                 "FlutterFan off",
@@ -1176,11 +1355,15 @@ mod tests {
                 "save Turned 0 pages=true",
             ]
         );
+        let record = &driver.session.cycle.record;
+        assert_eq!(record.sealed_drop_mbar, Some(2.0));
+        assert_eq!(record.seal_lost_threshold_mbar, Some(1.5));
+        assert!(record.acquired_at.is_some() && record.classification_started_at.is_some());
         assert_eq!(
             driver.session.left_sequence, 0,
             "not advanced before the save"
         );
-        // Classification ended at vacuum off: a lost seal no longer counts.
+        // Classification ended at Turn blower on: a lost seal no longer counts.
         driver.pressure(0.0, 3);
         assert!(driver.take_log().is_empty());
 
@@ -1202,7 +1385,7 @@ mod tests {
     #[test]
     fn the_next_touchdown_keeps_the_turn_blower_until_its_cutoff() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
+        driver.run_to_dwell();
         driver.turn();
         driver.take_log();
         driver.feed(Input::Saved(Ok(())));
@@ -1219,21 +1402,14 @@ mod tests {
         driver.finish(hold());
         assert_eq!(driver.take_log(), ["capture"]);
         driver.feed(Input::Captured(Ok(Arc::new(pair()))));
-        assert_eq!(
-            driver.take_log(),
-            [
-                "Vacuum on",
-                "FlutterFan on",
-                "ToClassificationStart NotConfirmedOff"
-            ]
-        );
+        assert_eq!(driver.take_log(), ["Vacuum on", "FlutterFan on"]);
         assert_eq!(driver.session.cycle.record.left_sequence, 2);
     }
 
     #[test]
     fn a_touchdown_without_a_cutoff_switches_the_turn_blower_off_before_the_capture() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
+        driver.run_to_dwell();
         driver.turn();
         driver.feed(Input::Saved(Ok(())));
         driver.advance(BASELINE_WAIT);
@@ -1248,38 +1424,92 @@ mod tests {
     }
 
     #[test]
-    fn pickup_failures_switch_all_off_log_the_attempt_and_block() {
-        for (drop, result) in [
-            (0.0, AttemptResult::VacuumFault),
-            (0.8, AttemptResult::NeverSealed),
+    fn the_vacuum_spinning_up_at_the_start_of_the_dwell_is_not_a_fault() {
+        let mut driver = Driver::new();
+        driver.run_to_dwell();
+        driver.take_log();
+        // As logged on the machine: no drop yet, right after VACUUM ON.
+        driver.pressure(0.0, 3);
+        assert!(driver.take_log().is_empty());
+
+        driver.acquire();
+        assert_eq!(driver.take_log(), ["ToClassificationStart NotConfirmedOff"]);
+    }
+
+    #[test]
+    fn dwell_failures_switch_all_off_lift_off_the_book_log_and_block() {
+        for (drop, samples, result) in [
+            (1.0, 5, AttemptResult::NeverSealed),
+            (0.0, 3, AttemptResult::VacuumFault),
+            (0.0, 0, AttemptResult::NoVerdict),
         ] {
             let mut driver = Driver::new();
-            driver.run_to_classification();
+            driver.run_to_dwell();
             driver.take_log();
-            driver.pressure(drop, 3);
+            driver.pressure(drop, samples);
+            driver.advance(DWELL);
 
+            // Decided in the hold: nothing lifts before the relays are off.
             assert_eq!(
                 driver.take_log(),
-                [
-                    "ALL OFF".to_string(),
-                    format!("save {result:?} 0 pages=false")
-                ]
+                ["ALL OFF", "ToClassificationStart ConfirmedOff"],
+                "{result:?}"
+            );
+            assert_eq!(driver.session.capture, CaptureStatus::Ready);
+            driver.finish(LiftOutcome::Completed(None));
+            assert_eq!(
+                driver.take_log(),
+                [format!("save {result:?} 0 pages=false")]
             );
             assert!(matches!(
                 driver.session.capture,
                 CaptureStatus::Blocked { .. }
             ));
+            let record = &driver.session.cycle.record;
+            assert_eq!(record.sealed_drop_mbar, None);
+            assert_eq!(record.failed_leg, None);
             assert_eq!(driver.session.left_sequence, 0);
         }
     }
 
     #[test]
-    fn a_lost_seal_cancels_the_leg_and_logs_where_it_stopped() {
+    fn the_blower_taking_the_page_off_is_not_a_lost_seal() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
-        driver.pressure(2.0, 3);
+        driver.run_to_dwell();
+        driver.acquire();
+        for _ in 0..4 {
+            driver.finish(LiftOutcome::Completed(None));
+        }
+        assert_eq!(
+            driver.take_log().last().map(String::as_str),
+            Some("ToVacuumOff NotConfirmedOff")
+        );
+
+        driver.pressure(1.0, 3);
+        driver.pressure(0.0, 3);
+        assert!(driver.take_log().is_empty(), "the turn goes on");
+        driver.finish(LiftOutcome::Completed(None));
+        driver.finish(LiftOutcome::Completed(None));
+        assert_eq!(
+            driver.take_log(),
+            [
+                "Vacuum off",
+                "ToFinalLift ConfirmedOff",
+                "save Turned 0 pages=true"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lost_seal_from_the_anchor_on_cancels_the_leg_and_logs_where_it_stopped() {
+        let mut driver = Driver::new();
+        driver.run_to_dwell();
+        driver.acquire();
+        // On the way to the anchor a weak seal does not count yet.
+        driver.pressure(1.0, 3);
+        driver.finish(LiftOutcome::Completed(None));
         driver.take_log();
-        driver.pressure(0.3, 3);
+        driver.pressure(1.4, 3);
         assert_eq!(driver.take_log(), ["cancel", "ALL OFF"]);
 
         driver.finish(LiftOutcome::Cancelled {
@@ -1290,14 +1520,14 @@ mod tests {
         let record = &driver.session.cycle.record;
         assert_eq!(record.stop_position_mm, Some(-150.0));
         assert_eq!(record.failed_leg.as_deref(), Some("ToWiggleStart"));
-        assert_eq!(record.trigger_drop_mbar, Some(BASELINE - (BASELINE - 0.3)));
+        assert_eq!(record.trigger_drop_mbar, Some(BASELINE - (BASELINE - 1.4)));
     }
 
     #[test]
     fn a_leg_that_faults_by_itself_is_not_cancelled_again_and_still_blocks() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
-        driver.pressure(2.0, 3);
+        driver.run_to_dwell();
+        driver.acquire();
         driver.take_log();
         driver.finish(LiftOutcome::Fault(LiftFault::TimedOut));
 
@@ -1308,25 +1538,13 @@ mod tests {
         );
         assert_eq!(driver.session.cycle.step, Step::Blocked(ScanBlock::Other));
         let record = &driver.session.cycle.record;
-        assert_eq!(record.failed_leg.as_deref(), Some("ToWiggleStart"));
-    }
-
-    #[test]
-    fn no_pressure_verdict_in_time_fails_the_attempt() {
-        let mut driver = Driver::new();
-        driver.run_to_classification();
-        driver.take_log();
-        driver.advance(CLASSIFY_TIMEOUT);
-        assert_eq!(
-            driver.take_log(),
-            ["ALL OFF", "save NoVerdict 0 pages=false"]
-        );
+        assert_eq!(record.failed_leg.as_deref(), Some("ToClassificationStart"));
     }
 
     #[test]
     fn a_failed_relay_command_stops_and_starts_no_lift() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
+        driver.run_to_dwell();
         driver.take_log();
         // As if VACUUM ON had failed during the live Touchdown hold.
         driver.session.cycle.step = Step::Pickup;
@@ -1351,17 +1569,20 @@ mod tests {
     #[test]
     fn a_failed_cleanup_stops_but_keeps_the_pickup_outcome() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
+        driver.run_to_dwell();
+        for _ in 0..3 {
+            let effects = driver
+                .session
+                .on(driver.now, driver.wall, Input::Pressure(BASELINE));
+            assert!(effects.is_empty());
+        }
         let effects = driver
             .session
-            .on(driver.now, driver.wall, Input::Pressure(BASELINE - 0.8));
-        assert!(effects.is_empty());
-        driver
-            .session
-            .on(driver.now, driver.wall, Input::Pressure(BASELINE - 0.8));
-        driver
-            .session
-            .on(driver.now, driver.wall, Input::Pressure(BASELINE - 0.8));
+            .on(driver.now + DWELL, driver.wall + DWELL, Input::Tick);
+        assert_eq!(
+            effects.iter().map(describe).collect::<Vec<_>>(),
+            ["ALL OFF"]
+        );
         let effects = driver.session.on(
             driver.now,
             driver.wall,
@@ -1370,17 +1591,17 @@ mod tests {
 
         assert!(matches!(effects.as_slice(), [Effect::Stop(_)]));
         let stopped = driver.session.take_unlogged().unwrap();
-        assert_eq!(stopped.record.result, AttemptResult::NeverSealed);
+        assert_eq!(stopped.record.result, AttemptResult::VacuumFault);
         assert_eq!(
             stopped.record.detail.as_deref(),
-            Some("pickup failed: the page did not seal; then AllOff failed: timeout")
+            Some("pickup failed: the vacuum is not working; then AllOff failed: timeout")
         );
     }
 
     #[test]
     fn a_failed_save_blocks_without_advancing() {
         let mut driver = Driver::new();
-        driver.run_to_classification();
+        driver.run_to_dwell();
         driver.turn();
         driver.take_log();
         driver.feed(Input::Saved(Err("disk full".into())));

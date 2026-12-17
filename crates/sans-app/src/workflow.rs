@@ -1,6 +1,6 @@
-//! Operator workflow from Home consent through the running Scan session
-//! and Book aborted. The controller owns transitions and validates the page
-//! width.
+//! Operator workflow from Prepare consent, through Machine preparation (Home,
+//! then Vacuum calibration), to the running Scan session and Book aborted.
+//! The controller owns transitions and validates the page width.
 
 use std::path::Path;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use eframe::egui;
 use sans_core::{
     CaptureStatus, ControllerClosed, ControllerHandle, ControllerIntent, PageWidthEntry, ScanBlock,
-    ScanView,
+    ScanView, VacuumCalibration,
 };
 
 use crate::preview::{self, Viewfinder};
@@ -38,37 +38,65 @@ pub(crate) fn primary(
     Ok(())
 }
 
-pub(crate) fn home_action(
+/// What Prepare does, for the consent screens and Idle.
+const PREPARE_CONSENT: &str = "Prepare homes the lift, then runs the vacuum for about 5 s.";
+
+pub(crate) fn prepare_action(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
 ) -> Result<(), ControllerClosed> {
-    primary(ui, handle, "Home lift axis", None, ControllerIntent::Home)
+    primary(ui, handle, "Prepare", None, ControllerIntent::Prepare)
 }
 
-pub(crate) fn show_home_consent(ui: &mut egui::Ui, height: f32) {
+pub(crate) fn show_prepare_consent(ui: &mut egui::Ui, height: f32) {
     task_figure(ui, height, true);
     screen::headline(ui, "Keep hands clear.");
-    screen::instruction(
-        ui,
-        "Home moves the suction box up to establish the lift position.",
-    );
+    screen::instruction(ui, PREPARE_CONSENT);
 }
 
 pub(crate) fn show_homing(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
 ) -> Result<(), ControllerClosed> {
+    show_preparing(
+        ui,
+        handle,
+        ("Homing lift axis", "Homing..."),
+        "The suction box is moving up. Press Stop to halt it.",
+    )
+}
+
+pub(crate) fn show_calibrating(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+) -> Result<(), ControllerClosed> {
+    show_preparing(
+        ui,
+        handle,
+        ("Calibrating vacuum", "Calibrating..."),
+        "The vacuum runs for about 5 s at Home to measure the pickup thresholds. \
+         Press Stop to halt it.",
+    )
+}
+
+/// A Machine preparation step in progress: only Stop is offered.
+fn show_preparing(
+    ui: &mut egui::Ui,
+    handle: &ControllerHandle,
+    (title, indicator): (&str, &str),
+    body: &str,
+) -> Result<(), ControllerClosed> {
     let mut result = Ok(());
     screen::show(
         ui,
-        Header::new("Homing lift axis", Icon::Home),
+        Header::new(title, Icon::Home),
         1,
         |ui| {
             result = stop_actions(
                 ui,
                 handle,
                 |ui| {
-                    screen::action_indicator(ui, "Homing...");
+                    screen::action_indicator(ui, indicator);
                     Ok(())
                 },
                 |_| {},
@@ -77,7 +105,7 @@ pub(crate) fn show_homing(
         |ui, height| {
             task_figure(ui, height, true);
             screen::headline(ui, "Keep hands clear.");
-            screen::instruction(ui, "The suction box is moving up. Press Stop to halt it.");
+            screen::instruction(ui, body);
         },
     );
     result
@@ -92,6 +120,7 @@ fn task_figure(ui: &mut egui::Ui, height: f32, lift: bool) {
 pub(crate) fn show_idle(
     ui: &mut egui::Ui,
     handle: &ControllerHandle,
+    calibration: Option<&VacuumCalibration>,
     exit: impl FnOnce(&mut egui::Ui),
 ) -> Result<(), ControllerClosed> {
     let mut result = Ok(());
@@ -100,8 +129,8 @@ pub(crate) fn show_idle(
         Header::new("Idle", Icon::Book),
         2,
         |ui| {
-            if screen::button(ui, "Home lift axis", Some(Icon::Home), Key::Normal).clicked() {
-                result = send(ui, handle, ControllerIntent::Home);
+            if screen::button(ui, "Prepare again", Some(Icon::Home), Key::Normal).clicked() {
+                result = send(ui, handle, ControllerIntent::Prepare);
             }
             result = result.and(stop_actions(
                 ui,
@@ -126,10 +155,17 @@ pub(crate) fn show_idle(
                 "Press New Book or the green button to set the page width.",
             );
             screen::reading(ui, "Lift position", "Verified");
-            screen::instruction(
-                ui,
-                "Home moves the suction box up. Keep hands clear when using Home.",
-            );
+            if let Some(calibration) = calibration {
+                screen::reading(
+                    ui,
+                    "Unsealed drop",
+                    format!(
+                        "{:.2} mbar, σ {:.3} mbar",
+                        calibration.unsealed_drop_mbar, calibration.sigma_mbar
+                    ),
+                );
+            }
+            screen::instruction(ui, "Keep hands clear when using Prepare again.");
         },
     );
     result

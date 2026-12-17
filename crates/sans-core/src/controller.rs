@@ -22,11 +22,13 @@ use sans_odrive::{
 use crate::device_values::{lift_settings, link_settings};
 use crate::{prepare_machine_profile, PreparedMachineProfile, StartupError};
 
+mod calibration;
 mod cycle;
 mod machine;
 mod persist;
 mod workflow;
 
+pub use calibration::VacuumCalibration;
 use cycle::{BoardCommand, Effect, Input, Step};
 use machine::{setup_state, spawn_machine, MachineRequest};
 use persist::SaveRequest;
@@ -39,7 +41,7 @@ const EXIT_RESTORE_WAIT: Duration = Duration::from_millis(500);
 
 /// The complete set of UI-to-controller actions.
 ///
-/// `Home` moves the lift axis only with the operator's explicit consent.
+/// `Prepare` moves the lift axis only with the operator's explicit consent.
 /// Otherwise only a Scan session moves it: `Start`, `RetryCapture` and
 /// `RetrySave` run its Capture cycle and `AbortBook` parks it. No intent
 /// arms or moves it directly. Only `ClearStop` clears its errors, and only
@@ -53,8 +55,9 @@ pub enum ControllerIntent {
     ClearStop,
     /// Acquire one complete stationary Capture pair for diagnostics, in Setup only.
     CapturePair,
-    /// Consent to native Home. Accepted in Setup while the live gates pass.
-    Home,
+    /// Consent to Machine preparation: native Home, then Vacuum calibration
+    /// at the Home position. Accepted in Setup and Idle while the live gates pass.
+    Prepare,
     /// Prepare a new book: go to page-width entry from Idle or Ready.
     NewBook,
     /// Enter the book's page width in whole millimetres.
@@ -127,11 +130,12 @@ pub struct TelemetrySummary {
     pub cycle_ms: u64,
 }
 
-/// Whether the live gates allow Home and scanning. Position trust is
-/// separate: the workflow screen shows whether Home is still needed.
+/// Whether the live gates allow Prepare and scanning. Position trust and
+/// the Vacuum calibration are separate: the workflow screen shows whether
+/// Prepare is still needed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ScanReadiness {
-    /// A live gate fails, so Home and Start are refused.
+    /// A live gate fails, so Prepare and Start are refused.
     Disabled {
         /// Why scanning is unavailable.
         reason: String,
@@ -268,11 +272,11 @@ pub struct ScanView {
 /// The status LED colour, projected from the workflow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Led {
-    /// Setup, Home consent, Idle and page-width entry.
+    /// Setup, Prepare consent, Idle and page-width entry.
     Blue,
     /// Ready.
     Green,
-    /// Home or scanning in progress.
+    /// Machine preparation or scanning in progress.
     Amber,
     /// Stop latched.
     Red,
@@ -281,13 +285,15 @@ pub enum Led {
 /// Authoritative workflow projection rendered by the native UI.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MachineScreen {
-    /// The non-actuating live-readiness screen. Home consent is given here.
+    /// The non-actuating live-readiness screen. Prepare consent is given here.
     Setup(SetupState),
     /// Diagnostic complete-pair acquisition and its latest presentation-safe result.
     CapturePreview(CapturePreview),
-    /// Native Home is running.
+    /// Machine preparation's native Home is running.
     Homing,
-    /// Position trust is held; New Book is next.
+    /// Machine preparation's Vacuum calibration is running.
+    CalibratingVacuum,
+    /// Position trust and a Vacuum calibration are held; New Book is next.
     Idle,
     /// Page-width entry.
     PageWidth(PageWidthEntry),
@@ -324,6 +330,9 @@ pub struct ControllerSnapshot {
     pub stop: Option<StopStatus>,
     /// The latest Monospace pressure reading in millibar, if any arrived.
     pub pressure_mbar: Option<f32>,
+    /// The Vacuum calibration in effect, until the software exits or the
+    /// Monospace board reconnects.
+    pub calibration: Option<VacuumCalibration>,
 }
 
 /// Machine-thread-owned Camera behavior. Blocking work runs here, never on
@@ -662,6 +671,8 @@ fn spawn_controller<Factory: MachineFactory>(
                 pressure_mbar: None,
                 shown_led: None,
                 light_lit: false,
+                streaming: false,
+                calibration: None,
                 orphans: Vec::new(),
             };
             // Without a Machine thread the lift axis and Stop still run.
@@ -703,11 +714,20 @@ fn spawn_controller<Factory: MachineFactory>(
                     match event {
                         LiftEvent::TurnBlowerCutoff { id } => {
                             if state.workflow.lift_op() == Some(id) {
-                                changed |= cycle.drive(&mut state.workflow, Input::TurnBlowerCutoff);
+                                changed |=
+                                    cycle.drive(&mut state.workflow, Input::TurnBlowerCutoff);
                             }
                         }
                         LiftEvent::Finished { id, outcome, .. } => {
-                            changed |= state.workflow.home_finished(id, &outcome);
+                            if state.workflow.home_finished(id, &outcome) {
+                                changed = true;
+                                drive_calibration(
+                                    &mut state,
+                                    cycle.board,
+                                    command_ms,
+                                    calibration::Input::Begin,
+                                );
+                            }
                             if let Workflow::Scanning(session) = &mut state.workflow {
                                 if session.lift_op == Some(id) {
                                     session.lift_op = None;
@@ -719,8 +739,18 @@ fn spawn_controller<Factory: MachineFactory>(
                         LiftEvent::StopChanged { .. } => changed = true,
                     }
                 }
-                if state.workflow.cycle_wakeup().is_some_and(|at| at <= Instant::now()) {
+                if state
+                    .workflow
+                    .cycle_wakeup()
+                    .is_some_and(|at| at <= Instant::now())
+                {
                     changed |= cycle.drive(&mut state.workflow, Input::Tick);
+                    changed |= drive_calibration(
+                        &mut state,
+                        cycle.board,
+                        command_ms,
+                        calibration::Input::Tick,
+                    );
                 }
                 if changed && !state.publish(&mut lift, &mut board) {
                     return;
@@ -792,7 +822,8 @@ fn spawn_controller<Factory: MachineFactory>(
                 match message {
                     Inbox::Intent(ControllerIntent::Stop) => {
                         let cause = StopCause::Requested(stopped_by.into());
-                        lift.axis.stop(Instant::now(), cause, &mut relays(&mut board));
+                        lift.axis
+                            .stop(Instant::now(), cause, &mut relays(&mut board));
                         if !state.publish(&mut lift, &mut board) {
                             return;
                         }
@@ -833,17 +864,20 @@ fn spawn_controller<Factory: MachineFactory>(
                             return;
                         }
                     }
-                    Inbox::Intent(ControllerIntent::Home) => {
-                        let setup = matches!(state.workflow, Workflow::Setup { .. } | Workflow::Idle);
+                    Inbox::Intent(ControllerIntent::Prepare) => {
+                        let setup =
+                            matches!(state.workflow, Workflow::Setup { .. } | Workflow::Idle);
                         let ready = state.readiness(&lift, board.is_some()).is_enabled();
-                        // A Scan session's capture never blocks Home: Stop
+                        // A Scan session's capture never blocks Prepare: Stop
                         // ended its session, so its late result is dropped.
                         let previewing = matches!(capturing, Some(CaptureFor::Preview));
                         if !setup || !ready || previewing {
                             continue;
                         }
-                        // Homing leaves the diagnostic preview behind.
+                        // Preparing leaves the diagnostic preview behind, and
+                        // replaces any earlier calibration.
                         state.screen = MachineScreen::Setup(state.setup.clone());
+                        state.calibration = None;
                         state.workflow = match lift.home(Instant::now(), &mut relays(&mut board)) {
                             Ok(id) => {
                                 log::info!("Home started as lift operation {id:?}");
@@ -852,7 +886,7 @@ fn spawn_controller<Factory: MachineFactory>(
                             Err(rejection) => {
                                 log::error!("Home refused: {rejection:?}");
                                 Workflow::Setup {
-                                    home_failure: Some(format!("Home was refused: {rejection:?}")),
+                                    failure: Some(format!("Home was refused: {rejection:?}")),
                                 }
                             }
                         };
@@ -907,16 +941,25 @@ fn spawn_controller<Factory: MachineFactory>(
                             log::warn!("ignored Start: an earlier capture is still running");
                             continue;
                         }
-                        state.workflow = match create_session_directory(
-                            profile.data_root(),
-                            SystemTime::now(),
-                        ) {
+                        // Ready is only kept with a calibration.
+                        let Some(calibration) = state.calibration else {
+                            continue;
+                        };
+                        let created =
+                            create_session_directory(profile.data_root(), SystemTime::now())
+                                .and_then(|directory| {
+                                    persist::append_calibration(&directory, &calibration)?;
+                                    Ok(directory)
+                                });
+                        state.workflow = match created {
                             Err(error) => {
-                                log::error!("Start failed: cannot create the Scan session directory: {error}");
+                                log::error!(
+                                    "Start failed: cannot create the Scan session: {error}"
+                                );
                                 Workflow::Ready {
                                     page_width_mm,
                                     notice: Some(format!(
-                                        "cannot create the Scan session directory: {error}"
+                                        "cannot create the Scan session: {error}"
                                     )),
                                 }
                             }
@@ -926,9 +969,14 @@ fn spawn_controller<Factory: MachineFactory>(
                                     directory,
                                     page_width_mm,
                                     &profile.profile().pickup,
+                                    calibration,
                                 );
                                 // The light and the pressure stream run for the whole session.
-                                let lit = light_and_stream(&mut board, &mut state.light_lit);
+                                let lit = light_and_stream(
+                                    &mut board,
+                                    &mut state.light_lit,
+                                    &mut state.streaming,
+                                );
                                 if let Err(error) = &lit {
                                     log::error!("Scan session start failed: {error}");
                                     session.capture = CaptureStatus::Blocked {
@@ -961,7 +1009,9 @@ fn spawn_controller<Factory: MachineFactory>(
                     ) => {
                         state.reconcile(&lift, board.is_some());
                         let (wanted, input) = match intent {
-                            ControllerIntent::RetryCapture => (ScanBlock::Capture, Input::RetryCapture),
+                            ControllerIntent::RetryCapture => {
+                                (ScanBlock::Capture, Input::RetryCapture)
+                            }
                             _ => (ScanBlock::Save, Input::RetrySave),
                         };
                         let Workflow::Scanning(session) = &mut state.workflow else {
@@ -972,7 +1022,11 @@ fn spawn_controller<Factory: MachineFactory>(
                             continue;
                         }
                         // The block switched the light and the pressure stream off.
-                        match light_and_stream(&mut board, &mut state.light_lit) {
+                        match light_and_stream(
+                            &mut board,
+                            &mut state.light_lit,
+                            &mut state.streaming,
+                        ) {
                             Err(reason) => {
                                 log::error!("{intent:?} failed: {reason}");
                                 session.capture = CaptureStatus::Blocked { reason };
@@ -1048,6 +1102,8 @@ fn spawn_controller<Factory: MachineFactory>(
                             Ok((_, diagnostic)) => log_ready(diagnostic),
                             Err(blocker) => log::error!("board setup: {}", blocker.summary),
                         }
+                        // A board that (re)connects needs a fresh Vacuum calibration.
+                        state.calibration = None;
                         board_setup = Some(opened.map(|(opened, diagnostic)| {
                             board = Some(opened);
                             diagnostic
@@ -1079,7 +1135,8 @@ fn spawn_controller<Factory: MachineFactory>(
                                         log::error!("Scan session capture failed: {error}")
                                     }
                                 }
-                                let result = result.map(Arc::new).map_err(|error| error.to_string());
+                                let result =
+                                    result.map(Arc::new).map_err(|error| error.to_string());
                                 CycleDriver {
                                     lift: &mut lift,
                                     board: &mut board,
@@ -1141,6 +1198,12 @@ fn spawn_controller<Factory: MachineFactory>(
                         // the telemetry rate, so the next one carries the latest.
                         log::debug!("pressure {mbar} mbar");
                         state.pressure_mbar = Some(mbar);
+                        drive_calibration(
+                            &mut state,
+                            &mut board,
+                            command_ms,
+                            calibration::Input::Pressure(mbar),
+                        );
                         let changed = CycleDriver {
                             lift: &mut lift,
                             board: &mut board,
@@ -1151,9 +1214,9 @@ fn spawn_controller<Factory: MachineFactory>(
                             deferred: &mut deferred,
                         }
                         .drive(&mut state.workflow, Input::Pressure(mbar));
-                        let due = lift.last_publish.is_none_or(|last| {
-                            last.elapsed() >= TELEMETRY_PUBLISH_INTERVAL
-                        });
+                        let due = lift
+                            .last_publish
+                            .is_none_or(|last| last.elapsed() >= TELEMETRY_PUBLISH_INTERVAL);
                         if (changed || due) && !state.publish(&mut lift, &mut board) {
                             return;
                         }
@@ -1162,8 +1225,11 @@ fn spawn_controller<Factory: MachineFactory>(
                         log::error!("board lost: {}", blocker.summary);
                         // Stop while the board may still switch its relays off.
                         let cause = StopCause::LinkLost(blocker.summary.clone());
-                        lift.axis.stop(Instant::now(), cause, &mut relays(&mut board));
+                        lift.axis
+                            .stop(Instant::now(), cause, &mut relays(&mut board));
                         board = None;
+                        state.streaming = false;
+                        state.calibration = None;
                         // Captures need the board's light, and the blocker stays shown.
                         state.cameras_live = false;
                         state.set_setup(SetupState::Blocked {
@@ -1179,7 +1245,8 @@ fn spawn_controller<Factory: MachineFactory>(
                         if matches!(state.workflow, Workflow::Scanning(_)) {
                             let cause =
                                 StopCause::Uncertain(format!("Machine lost: {}", blocker.summary));
-                            lift.axis.stop(Instant::now(), cause, &mut relays(&mut board));
+                            lift.axis
+                                .stop(Instant::now(), cause, &mut relays(&mut board));
                         }
                         state.cameras_live = false;
                         state.set_setup(SetupState::Blocked {
@@ -1339,15 +1406,62 @@ impl CycleDriver<'_> {
     }
 
     fn board_command(&mut self, command: BoardCommand) -> Result<Option<f32>, String> {
-        let Some(board) = self.board.as_mut() else {
-            return Err("no Monospace connection".into());
-        };
-        match command {
-            BoardCommand::Relay(relay, on) => board.set_relay(relay, on).map(|()| None),
-            BoardCommand::AllOff => board.all_off(self.within).map(|()| None),
-            BoardCommand::ReadPressure => board.read_pressure().map(Some),
+        board_command(self.board, self.within, command)
+    }
+}
+
+/// Send one board command and wait for its reply; `Some` carries a reading.
+/// `within` is the `ALL OFF` reply budget.
+fn board_command(
+    board: &mut Option<Box<dyn MachineBoard>>,
+    within: Duration,
+    command: BoardCommand,
+) -> Result<Option<f32>, String> {
+    let Some(board) = board.as_mut() else {
+        return Err("no Monospace connection".into());
+    };
+    match command {
+        BoardCommand::Relay(relay, on) => board.set_relay(relay, on).map(|()| None),
+        BoardCommand::AllOff => board.all_off(within).map(|()| None),
+        BoardCommand::ReadPressure => board.read_pressure().map(Some),
+        BoardCommand::PressureStream(on) => board.set_pressure_stream(on).map(|()| None),
+    }
+}
+
+/// Run a Vacuum calibration's effects against the board, feeding each reply
+/// straight back; true when it did anything. Its outcome ends Machine
+/// preparation: Idle with the calibration, or Setup with the reason.
+fn drive_calibration(
+    state: &mut Projection,
+    board: &mut Option<Box<dyn MachineBoard>>,
+    within: Duration,
+    input: calibration::Input,
+) -> bool {
+    let Workflow::Calibrating(calibrator) = &mut state.workflow else {
+        return false;
+    };
+    let mut changed = false;
+    let mut inputs = VecDeque::from([input]);
+    while let Some(input) = inputs.pop_front() {
+        for effect in calibrator.on(Instant::now(), input) {
+            changed = true;
+            log::debug!("Vacuum calibration: {effect:?}");
+            match effect {
+                calibration::Effect::Board(command) => {
+                    let reply = board_command(board, within, command);
+                    if command == BoardCommand::PressureStream(true) && reply.is_ok() {
+                        state.streaming = true;
+                    }
+                    inputs.push_back(calibration::Input::Board(command, reply));
+                }
+                calibration::Effect::Done(result) => {
+                    state.calibration = state.workflow.calibration_finished(result);
+                    return true;
+                }
+            }
         }
     }
+    changed
 }
 
 /// Which request the one Capture pair in flight answers.
@@ -1377,6 +1491,10 @@ struct Projection {
     shown_led: Option<Led>,
     /// The capture light this workflow switched on for a Scan session.
     light_lit: bool,
+    /// The pressure stream this workflow started for calibration or scanning.
+    streaming: bool,
+    /// The Vacuum calibration Machine preparation measured.
+    calibration: Option<VacuumCalibration>,
     /// Attempt records of Scan sessions a Stop or lost gate ended.
     orphans: Vec<SaveRequest>,
 }
@@ -1387,7 +1505,7 @@ impl Projection {
         self.setup = setup;
     }
 
-    /// The live gates for Home and scanning.
+    /// The live gates for Prepare and scanning.
     fn readiness(&self, lift: &LiftLink, board_live: bool) -> ScanReadiness {
         let reason = if !self.cameras_live {
             "the Cameras are not ready"
@@ -1406,17 +1524,17 @@ impl Projection {
     }
 
     /// Return to Setup, dropping any in-memory Scan session, when a live
-    /// gate fails or native Position trust is lost. Fresh homed evidence may
-    /// return Setup to Idle; interrupted work never resumes automatically.
-    /// #30 will keep the interrupted Capture cycle instead.
+    /// gate fails, native Position trust is lost or the Vacuum calibration
+    /// is gone. With both still held, Setup returns to Idle, as after Clear
+    /// Stop; interrupted work never resumes automatically. #30 will keep the
+    /// interrupted Capture cycle instead.
     fn reconcile(&mut self, lift: &LiftLink, board_live: bool) {
         let enabled = self.readiness(lift, board_live).is_enabled();
         let trusted = lift.axis.status(Instant::now()).position_trusted;
+        let prepared = trusted && self.calibration.is_some();
         let keep = match self.workflow {
             Workflow::Setup { .. } => {
-                if enabled
-                    && trusted
-                    && matches!(self.workflow, Workflow::Setup { home_failure: None })
+                if enabled && prepared && matches!(self.workflow, Workflow::Setup { failure: None })
                 {
                     self.workflow = Workflow::Idle;
                 }
@@ -1425,7 +1543,10 @@ impl Projection {
             // A running Home always ends in exactly one finish, Stop included,
             // so Homing waits for it and the button keeps meaning Stop.
             Workflow::Homing(_) => true,
-            _ => enabled && trusted,
+            // A calibration ends by itself within seconds, but must not
+            // switch the vacuum on again after a Stop.
+            Workflow::Calibrating(_) => lift.axis.stop_status().is_none(),
+            _ => enabled && prepared,
         };
         if !keep {
             if let Workflow::Scanning(session) = &mut self.workflow {
@@ -1441,9 +1562,9 @@ impl Projection {
             return MachineScreen::Exited;
         }
         match &self.workflow {
-            Workflow::Setup { home_failure: None } => self.screen.clone(),
+            Workflow::Setup { failure: None } => self.screen.clone(),
             Workflow::Setup {
-                home_failure: Some(failure),
+                failure: Some(failure),
             } => {
                 let mut reasons = match &self.setup {
                     SetupState::Blocked { reasons } => reasons.clone(),
@@ -1453,6 +1574,7 @@ impl Projection {
                 MachineScreen::Setup(SetupState::Blocked { reasons })
             }
             Workflow::Homing(_) => MachineScreen::Homing,
+            Workflow::Calibrating(_) => MachineScreen::CalibratingVacuum,
             Workflow::Idle => MachineScreen::Idle,
             Workflow::PageWidth { rejected_mm } => MachineScreen::PageWidth(PageWidthEntry {
                 minimum_mm: self.page_width_mm.0,
@@ -1498,15 +1620,19 @@ impl Projection {
         let keep_light = self.screen != MachineScreen::Exited
             && matches!(&self.workflow, Workflow::Scanning(session)
                 if !matches!(session.capture, CaptureStatus::Blocked { .. }));
+        let keep_stream = keep_light
+            || (self.screen != MachineScreen::Exited
+                && matches!(self.workflow, Workflow::Calibrating(_)));
+        if self.streaming && !keep_stream {
+            self.streaming = false;
+            if let Some(Err(error)) = board.as_mut().map(|board| board.set_pressure_stream(false)) {
+                log::error!("cannot stop the pressure stream: {error}");
+            }
+        }
         if self.light_lit && !keep_light {
             self.light_lit = false;
-            if let Some(board) = board.as_mut() {
-                if let Err(error) = board.set_pressure_stream(false) {
-                    log::error!("cannot stop the pressure stream: {error}");
-                }
-                if let Err(error) = board.set_light(false) {
-                    log::error!("cannot switch the capture light off: {error}");
-                }
+            if let Some(Err(error)) = board.as_mut().map(|board| board.set_light(false)) {
+                log::error!("cannot switch the capture light off: {error}");
             }
         }
         let led = self.workflow.led(lift.axis.stop_status().is_some());
@@ -1527,6 +1653,7 @@ impl Projection {
             lift_axis: lift.status(Instant::now()),
             stop: lift.axis.stop_status(),
             pressure_mbar: self.pressure_mbar,
+            calibration: self.calibration,
         };
         self.revision += 1;
         self.snapshots.send(snapshot).is_ok()
@@ -1543,6 +1670,7 @@ impl ScanReadiness {
 fn light_and_stream(
     board: &mut Option<Box<dyn MachineBoard>>,
     lit: &mut bool,
+    streaming: &mut bool,
 ) -> Result<(), String> {
     let Some(board) = board.as_mut() else {
         return Err("no Monospace connection".into());
@@ -1553,7 +1681,9 @@ fn light_and_stream(
     *lit = true;
     board
         .set_pressure_stream(true)
-        .map_err(|error| format!("PRESS START failed: {error}"))
+        .map_err(|error| format!("PRESS START failed: {error}"))?;
+    *streaming = true;
+    Ok(())
 }
 
 /// The board's `ALL OFF` port, or a failure when no board is open.
@@ -1879,6 +2009,7 @@ mod tests {
                 scan_readiness: ScanReadiness::Enabled,
                 stop: None,
                 pressure_mbar: None,
+                calibration: None,
             })
             .unwrap();
         let latest = pair(2);
@@ -1889,6 +2020,7 @@ mod tests {
             scan_readiness: ScanReadiness::Enabled,
             stop: None,
             pressure_mbar: None,
+            calibration: None,
         };
         snapshots.send(expected.clone()).unwrap();
 
@@ -1913,6 +2045,7 @@ mod tests {
             scan_readiness: ScanReadiness::Enabled,
             stop: None,
             pressure_mbar: None,
+            calibration: None,
         };
         snapshots.send(exited.clone()).unwrap();
         snapshots.close();

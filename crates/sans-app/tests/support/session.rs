@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use super::cameras::{CaptureCalls, FixtureFactory, Gate, GateRelease, Step};
 use super::fixtures::{portrait_full_frame, Fixture};
 
-const WAIT_LIMIT: Duration = Duration::from_secs(10);
+const WAIT_LIMIT: Duration = Duration::from_secs(20);
 /// Most frames [`Session::settle`] and the harness's own runs step.
 const SETTLE_LIMIT: usize = 600;
 /// Unchanged frames after which [`Session::settle`] treats the screen as still.
@@ -132,7 +132,7 @@ impl Session {
         session
     }
 
-    /// Start a whole scanner, with a lift axis that homes, and wait until Home may be given.
+    /// Start a whole scanner, with a lift axis that homes, and wait until Prepare may be given.
     pub fn scanner(pair: (Fixture, Fixture), viewport: Viewport) -> Self {
         Self::scanner_rendered(pair, viewport, None)
     }
@@ -149,7 +149,7 @@ impl Session {
         );
         let profile = with_relaxed_timing(&format!("{VALID_PROFILE}{LIFT_AXIS}"));
         let mut session = Self::controller_with(&profile, factory, calls, viewport, renderer);
-        session.wait_for_label("Home required");
+        session.wait_for_label("Preparation required");
         session
     }
 

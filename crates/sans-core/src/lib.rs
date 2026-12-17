@@ -24,6 +24,6 @@ pub use crate::controller::{
     bootstrap, CapturePreview, CaptureStatus, ControllerClosed, ControllerHandle, ControllerIntent,
     ControllerMachine, ControllerSnapshot, Led, LiftAxisStatus, MachineBoard, MachineEvent,
     MachineFactory, MachineScreen, OpenedBoard, PageWidthEntry, Relay, ScanBlock, ScanReadiness,
-    ScanView, SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary,
+    ScanView, SetupBlocker, SetupDiagnostic, SetupState, TelemetrySummary, VacuumCalibration,
 };
 pub use crate::device_values::{camera_settings, lift_settings, link_settings};
