@@ -10,7 +10,7 @@
       "startup_closed_loop_control": false,
       "startup_encoder_index_search": false,
       "startup_encoder_offset_calibration": false,
-      "startup_homing": null,
+      "startup_homing": false,
       "startup_motor_calibration": false,
       "startup_sensorless_control": false,
       "step_dir_always_on": false,
@@ -84,19 +84,19 @@
     },
     "encoder": {
       "config": {
-        "abs_spi_cs_gpio_pin": 7,
-        "bandwidth": 198,
+        "abs_spi_cs_gpio_pin": 6,
+        "bandwidth": 1000,
         "calib_range": 0.019999999552965164,
         "calib_scan_distance": 50.26548385620117,
         "calib_scan_omega": 12.566370964050293,
-        "cpr": 24,
+        "cpr": 16384,
         "enable_phase_interpolation": true,
         "find_idx_on_lockin_only": false,
         "idx_search_unidirectional": false,
         "ignore_illegal_hall_state": true,
-        "mode": 1,
-        "offset_float": 0.49492186307907104,
-        "offset": -21,
+        "mode": 257,
+        "offset_float": 0.06534373760223389,
+        "offset": -16363,
         "pre_calibrated": true,
         "sincos_gpio_pin_cos": 4,
         "sincos_gpio_pin_sin": 3,
@@ -124,11 +124,11 @@
     "min_endstop": {
       "config": {
         "debounce_ms": 50,
-        "enabled": null,
+        "enabled": true,
         "gpio_num": 1,
-        "is_active_high": null,
+        "is_active_high": true,
         "offset": 1,
-        "pullup": null
+        "pullup": true
       }
     },
     "motor": {
@@ -147,8 +147,8 @@
         "inverter_temp_limit_lower": 100,
         "inverter_temp_limit_upper": 120,
         "motor_type": 0,
-        "phase_inductance": 0.00023005447292234749,
-        "phase_resistance": 0.5791254043579102,
+        "phase_inductance": 0.0002353843447053805,
+        "phase_resistance": 0.5758506655693054,
         "pole_pairs": 4,
         "pre_calibrated": true,
         "requested_current_range": 20,
@@ -386,7 +386,7 @@
     "enable_ascii_protocol_on_usb": true,
     "enable_dc_bus_overvoltage_ramp": false,
     "enable_i2c_instead_of_can": false,
-    "enable_uart": true,
+    "enable_uart": false,
     "max_regen_current": 0,
     "uart_baudrate": 115200
   }
